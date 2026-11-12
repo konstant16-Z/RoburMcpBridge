@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>8.0</LangVersion>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>UiDispatcherTests</RootNamespace>
+    <AssemblyName>UiDispatcherTests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NUnit" Version="3.13.3" />
+    <PackageReference Include="NUnit.ConsoleRunner" Version="3.15.2" />
+    <PackageReference Include="NUnitLite" Version="3.13.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="RoburMcpBridge">
+      <HintPath>C:/OpnCod_Proj/PluginExample-main/mcp_working/plugin-registry/RoburMcpBridge/obj/v038/RoburMcpBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

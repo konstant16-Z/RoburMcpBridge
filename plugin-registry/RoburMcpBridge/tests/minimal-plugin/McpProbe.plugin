@@ -1,0 +1,13 @@
+{
+  "assemblies": {
+    "McpProbe": {
+      "assembly": "McpProbe.dll, McpProbe.ProbePluginHost"
+    }
+  },
+  "actions": {
+    "id_mcpprobe_ping": {
+      "cmd": "mcpprobe_ping",
+      "title": "MCP probe ping"
+    }
+  }
+}

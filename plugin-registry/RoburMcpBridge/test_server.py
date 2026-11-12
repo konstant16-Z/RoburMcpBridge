@@ -1,0 +1,200 @@
+"""Тесты MCP-слоя без Robur: сервер в памяти (Client(server)) и фейковый мост. Требуют mcp>=2 и pytest с плагином anyio."""
+import pytest
+
+from mcp import Client
+
+from robur_mcp.bridge_client import (
+    BridgeAmbiguous,
+    BridgeOutcomeUnknown,
+    BridgeProtocolError,
+    BridgeRejected,
+    BridgeUnavailable,
+)
+from robur_mcp.server import build_server
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+class FakeBridge:
+    def __init__(self, handler):
+        self.calls = []
+        self.kwargs = []
+        self._handler = handler
+
+    def call(self, action, *, uid=None, args=None, diagnostic=False, read_timeout=None, timeout_ms=None, async_=False, job_id=None):
+        self.calls.append((action, uid, args))
+        self.kwargs.append({"async_": async_, "job_id": job_id, "timeout_ms": timeout_ms})
+        return self._handler(action, uid, args)
+
+
+def ok(result, state="COMPLETED"):
+    return lambda action, uid, args: {"result": result, "executionState": state}
+
+
+def raising(exc):
+    def handler(action, uid, args):
+        raise exc
+
+    return handler
+
+
+def text_of(result):
+    return result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_tools_are_listed():
+    async with Client(build_server(FakeBridge(ok({})))) as client:
+        tools = await client.list_tools()
+    assert {tool.name for tool in tools.tools} == {
+        "robur_bridge_status",
+        "robur_list_commands",
+        "robur_execute",
+        "robur_open_project",
+        "robur_create_project",
+        "robur_job_status",
+    }
+
+
+@pytest.mark.anyio
+async def test_execute_passes_stripped_uid_and_args():
+    bridge = FakeBridge(ok({"value": 13, "valueType": "System.Int64"}))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_execute", {"uid": " list_anotatiove_scales ", "args": [1, "a", None, True]})
+    assert not result.is_error
+    assert bridge.calls == [("execute", "list_anotatiove_scales", [1, "a", None, True])]
+
+
+@pytest.mark.anyio
+async def test_execute_without_args_sends_empty_list():
+    bridge = FakeBridge(ok({"value": None, "valueType": "null"}))
+    async with Client(build_server(bridge)) as client:
+        await client.call_tool("robur_execute", {"uid": "updategui"})
+    assert bridge.calls == [("execute", "updategui", [])]
+
+
+@pytest.mark.anyio
+async def test_async_flag_is_passed_through():
+    bridge = FakeBridge(ok({"jobId": "abc123", "state": "QUEUED"}))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_execute", {"uid": "bridge_project_create", "args": [], "async_": True})
+    assert not result.is_error
+    assert bridge.calls == [("execute", "bridge_project_create", [])]
+    assert bridge.kwargs[-1]["async_"] is True
+
+
+@pytest.mark.anyio
+async def test_create_project_async_flag_passes_through():
+    # v0.3.8 §4.4 ТЗ_038: robur_create_project пробрасывает async_ в мост
+    bridge = FakeBridge(ok({"jobId": "abc456", "state": "QUEUED"}))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_create_project", {"name": "road1", "async_": True})
+    assert not result.is_error
+    assert bridge.calls == [("execute", "bridge_project_create", ["road1", None, "rbproj", None])]
+    assert bridge.kwargs[-1]["async_"] is True
+
+
+@pytest.mark.anyio
+async def test_job_status_passes_job_id():
+    bridge = FakeBridge(ok({"state": "DONE", "envelope": {"value": None}, "elapsedMs": 5}))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_job_status", {"job_id": " abc123 "})
+    assert not result.is_error
+    assert bridge.calls == [("job_status", None, None)]
+    assert bridge.kwargs[-1]["job_id"] == "abc123"
+
+
+@pytest.mark.anyio
+async def test_list_commands_takes_no_parameters():
+    bridge = FakeBridge(ok({"source": "registry", "commands": []}))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_list_commands", {})
+    assert not result.is_error
+    assert bridge.calls == [("list_commands", None, None)]
+
+
+@pytest.mark.anyio
+async def test_list_commands_passes_availability_flag():
+    # M3 (ТЗ rev.6): robur_list_commands отдаёт executionAvailabilityVerified:false как есть
+    bridge = FakeBridge(ok({
+        "source": "registry",
+        "executionAvailabilityVerified": False,
+        "total": 0, "count": 0, "truncated": False,
+        "commands": [],
+    }))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_list_commands", {})
+    assert not result.is_error
+    assert "executionAvailabilityVerified" in text_of(result)
+
+
+@pytest.mark.anyio
+async def test_empty_uid_and_nested_args_are_rejected_before_calling_bridge():
+    bridge = FakeBridge(ok({}))
+    async with Client(build_server(bridge)) as client:
+        empty = await client.call_tool("robur_execute", {"uid": "   "})
+        nested = await client.call_tool("robur_execute", {"uid": "x", "args": [{"a": 1}]})
+    assert empty.is_error and nested.is_error
+    assert bridge.calls == []
+
+
+@pytest.mark.anyio
+async def test_rejected_becomes_tool_error_with_code():
+    bridge = FakeBridge(raising(BridgeRejected("COMMAND_NOT_FOUND", "no such uid")))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_execute", {"uid": "nope"})
+    assert result.is_error and "COMMAND_NOT_FOUND" in text_of(result)
+
+
+@pytest.mark.anyio
+async def test_retry_advice_follows_execution_state():
+    cases = {
+        "TIMED_OUT_NOT_STARTED": "safe to retry",
+        "TIMED_OUT_RUNNING": "Do not retry",
+    }
+    for state, advice in cases.items():
+        bridge = FakeBridge(raising(BridgeRejected("COMMAND_TIMEOUT", "late", {"executionState": state})))
+        async with Client(build_server(bridge)) as client:
+            result = await client.call_tool("robur_execute", {"uid": "x"})
+        assert result.is_error and advice in text_of(result)
+
+
+@pytest.mark.anyio
+async def test_busy_and_unavailable_codes_say_retry_is_safe():
+    for code in ("BRIDGE_BUSY", "BRIDGE_UNAVAILABLE"):
+        bridge = FakeBridge(raising(BridgeRejected(code, "not now")))
+        async with Client(build_server(bridge)) as client:
+            result = await client.call_tool("robur_execute", {"uid": "x"})
+        assert result.is_error and "safe to retry" in text_of(result)
+
+
+@pytest.mark.anyio
+async def test_unknown_outcome_warns_against_retry_for_execute_only():
+    async with Client(build_server(FakeBridge(raising(BridgeOutcomeUnknown("t"))))) as client:
+        execute = await client.call_tool("robur_execute", {"uid": "x"})
+        listing = await client.call_tool("robur_list_commands", {})
+    assert "Do NOT retry" in text_of(execute)
+    assert "Retrying is safe" in text_of(listing)
+
+
+@pytest.mark.anyio
+async def test_ambiguous_bridge_asks_to_pick_one_instance():
+    async with Client(build_server(FakeBridge(raising(BridgeAmbiguous("2 instances"))))) as client:
+        result = await client.call_tool("robur_bridge_status", {})
+    text = text_of(result)
+    assert result.is_error
+    assert "--pipe" in text
+    assert "more than one robur instance" in text.lower()
+
+
+@pytest.mark.anyio
+async def test_unavailable_and_protocol_errors_do_not_leak_details():
+    async with Client(build_server(FakeBridge(raising(BridgeUnavailable("pipe secret-name"))))) as client:
+        unavailable = await client.call_tool("robur_bridge_status", {})
+    async with Client(build_server(FakeBridge(raising(BridgeProtocolError("raw internal"))))) as client:
+        protocol = await client.call_tool("robur_bridge_status", {})
+    assert unavailable.is_error and "secret-name" not in text_of(unavailable)
+    assert protocol.is_error and "raw internal" not in text_of(protocol)

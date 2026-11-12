@@ -1,0 +1,1462 @@
+// RoburMcpBridge — BridgeServer (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+using System.IO;
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Topomatic.ApplicationPlatform;
+
+
+
+namespace RoburMcpBridge
+{
+    internal enum TaskExecutionState { QUEUED, RUNNING, COMPLETED, FAILED, SKIPPED }
+    internal enum ClientWaitState
+    {
+        PENDING, RETURNED,
+        TIMED_OUT_NOT_STARTED, TIMED_OUT_RUNNING,
+        COMPLETED_AFTER_TIMEOUT, CLIENT_DISCONNECTED
+    }
+
+
+    internal static class BridgeServer
+    {
+        private static readonly object Sync = new object();
+        private static Thread _bootstrapThread;
+        private static CancellationTokenSource _cts;
+        private static NamedPipeServerStream _activePipe;
+        private static volatile string _state = "stopped";
+        private static bool _exitHooked;
+        // Б1: Interlocked-гейт занятости execute (0 = свободно, 1 = команда выполняется)
+        private static int _executeBusy;
+
+        // v0.3.6: реестр async-задач. job_status читает отсюда напрямую (без UiDispatcher,
+        // без _executeBusy). Очистка — ленивая в job_status: завершённые живут AsyncJobTtlMs.
+        internal static readonly ConcurrentDictionary<string, AsyncJobState> AsyncJobs =
+            new ConcurrentDictionary<string, AsyncJobState>(StringComparer.Ordinal);
+
+        public static string State { get { return _state; } }
+
+        public static void Start()
+        {
+            lock (Sync)
+            {
+                BridgeLog.Info("start requested; alive=" + (_bootstrapThread != null && _bootstrapThread.IsAlive) + "; state=" + _state);
+                if (_bootstrapThread != null && _bootstrapThread.IsAlive)
+                {
+                    return;
+                }
+
+                _cts = new CancellationTokenSource();
+                _state = "starting";
+                CancellationToken token = _cts.Token;
+                _bootstrapThread = new Thread(() => BootstrapAndServe(token));
+                _bootstrapThread.IsBackground = true;
+                _bootstrapThread.Name = "RoburMcpBootstrap";
+
+                if (!_exitHooked)
+                {
+                    AppDomain.CurrentDomain.ProcessExit += (s, e) =>
+                    {
+                        // Отладка Dispose-пути: видно в bridge.log, отработал ли fallback
+                        BridgeLog.Info("ProcessExit -> BridgeServer.Stop");
+                        Stop();
+                    };
+                    _exitHooked = true;
+                }
+
+                _bootstrapThread.Start();
+
+                // Код загружен -> удаляем кэш регистрации, чтобы и следующий старт
+                // Robur грузил сборку (иначе Initialize/bridge_start не вызовутся).
+                PluginCache.InvalidateOnce();
+            }
+        }
+
+        public static void Stop()
+        {
+            Thread thread;
+            lock (Sync)
+            {
+                thread = _bootstrapThread;
+
+                try
+                {
+                    if (_cts != null)
+                    {
+                        _cts.Cancel();
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    NamedPipeServerStream p = _activePipe;
+                    if (p != null)
+                    {
+                        p.Close();
+                    }
+                }
+                catch { }
+
+                // Ждём завершения bootstrap-потока (кроме случая вызова из него самого):
+                // иначе повторный bridge_start увидит живой поток и молча ничего не сделает.
+                Thread t = _bootstrapThread;
+                if (t != null && t != Thread.CurrentThread)
+                {
+                    try { t.Join(2000); } catch { }
+                }
+
+                RegistryManager.UnpublishEntry();
+                _state = "stopped";
+            }
+
+            // Ждём завершения фонового цикла вне lock: если bootstrap заблокирован
+            // в UiDispatcher.Invoke, остановка не должна вешать UI-поток навсегда.
+            if (thread != null && thread != Thread.CurrentThread && thread.IsAlive)
+            {
+                try { thread.Join(3000); } catch { }
+            }
+
+            lock (Sync)
+            {
+                if (_bootstrapThread == thread) _bootstrapThread = null;
+            }
+
+            // Уже после остановки: путь сборки известен всегда, кэш можно удалить.
+            PluginCache.DeleteNow();
+        }
+
+        private static void BootstrapAndServe(CancellationToken token)
+        {
+            try
+            {
+                BridgeLog.Info("bootstrap: start");
+                bool ready = WaitForUiReady(BridgeConfig.UiReadyTimeoutMs, token);
+                BridgeLog.Info("bootstrap: ui ready=" + ready);
+                if (!ready || token.IsCancellationRequested)
+                {
+                    _state = "failed_ui_not_ready";
+                    return;
+                }
+
+                // Сначала создаем пайп, потом публикуем реестр
+                // (Реализация ServerLoopAsync)
+                _state = "running";
+                BridgeLog.Info("bootstrap: server loop");
+                ServerLoopAsync(token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                _state = "stopped";
+                BridgeLog.Info("bootstrap: canceled");
+            }
+            catch (Exception ex)
+            {
+                _state = "failed";
+                BridgeLog.Error("bootstrap", ex);
+            }
+            finally
+            {
+                // Реестр не должен переживать остановленный мост (ghost <pid>.json).
+                RegistryManager.UnpublishEntry();
+                if (token.IsCancellationRequested) _state = "stopped";
+            }
+        }
+
+        private static bool WaitForUiReady(int timeoutMs, CancellationToken token)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs && !token.IsCancellationRequested)
+            {
+                try
+                {
+                    // Ограничение на попытку: если UI-поток занят модальным диалогом,
+                    // bootstrap не должен зависнуть навсегда (R1: Post вместо EndInvoke).
+                    if (UiDispatcher.Post(delegate { }, BridgeConfig.UiReadyAttemptTimeoutMs, token)
+                        == UiDispatchStatus.COMPLETED)
+                    {
+                        UiDispatcher.MarkUiReady();
+                        return true;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                catch
+                {
+                    // Игнорируем временные ошибки готовности UI
+                }
+
+                Thread.Sleep(BridgeConfig.UiReadyRetryIntervalMs);
+            }
+            return false;
+        }
+
+        private static async Task ServerLoopAsync(CancellationToken token)
+        {
+            bool registryPublished = false;
+
+            while (!token.IsCancellationRequested)
+            {
+                NamedPipeServerStream pipe = null;
+                try
+                {
+                    PipeSecurity ps = new PipeSecurity();
+                    SecurityIdentifier sid = WindowsIdentity.GetCurrent().User;
+                    ps.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
+                    // Б7: сетевые клиенты не допускаются (NetworkSid Deny).
+                    // WorldSid по этому пункту не добавляем.
+                    SecurityIdentifier networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
+                    ps.AddAccessRule(new PipeAccessRule(networkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
+                    pipe = new NamedPipeServerStream(
+                        BridgeConfig.PipeName,
+                        PipeDirection.InOut,
+                        NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Message,
+                        PipeOptions.Asynchronous,
+                        4096,
+                        4096,
+                        ps
+                    );
+
+                    lock (Sync)
+                    {
+                        _activePipe = pipe;
+                    }
+
+                    // Запрет №22: реестр публикуется только ПОСЛЕ создания пайпа,
+                    // иначе клиент увидит запись и получит "файл не найден" при подключении.
+                    if (!registryPublished)
+                    {
+                        BridgeLog.Info("pipe created: " + BridgeConfig.PipeName);
+                        RegistryManager.PublishEntry();
+                        registryPublished = true;
+                    }
+
+                    var waitTask = Task.Factory.FromAsync(
+                        pipe.BeginWaitForConnection,
+                        pipe.EndWaitForConnection,
+                        null
+                    );
+
+                    using (token.Register(() => { try { pipe.Close(); } catch { } }))
+                    {
+                        await waitTask.ConfigureAwait(false);
+                    }
+
+                    if (token.IsCancellationRequested) break;
+
+                    // K2: клиент обслуживается последовательно, _activePipe сбрасывается
+                    // в finally только после завершения сессии.
+                    await ProcessClientAsync(pipe, token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    if (pipe != null)
+                    {
+                        try { pipe.Dispose(); } catch { }
+                    }
+                    if (token.IsCancellationRequested) break;
+                    BridgeLog.Error("ServerLoopAsync", ex);
+                    try
+                    {
+                        await Task.Delay(500, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+                finally
+                {
+                    lock (Sync)
+                    {
+                        if (_activePipe == pipe)
+                        {
+                            _activePipe = null;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static async Task ProcessClientAsync(NamedPipeServerStream pipe, CancellationToken token)
+        {
+            using (pipe)
+            {
+                try
+                {
+                    // Если метод вызван до подключения клиента (автономный вызов/тесты),
+                    // дожидаемся соединения. В ServerLoopAsync труба уже подключена.
+                    if (!pipe.IsConnected)
+                    {
+                        try
+                        {
+                            await Task.Factory.FromAsync(
+                                pipe.BeginWaitForConnection,
+                                pipe.EndWaitForConnection,
+                                null).ConfigureAwait(false);
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // Клиент успел подключиться между проверкой и ожиданием.
+                            if (!pipe.IsConnected) throw;
+                        }
+                    }
+
+                    // K1/H3: сообщение собирается целиком. Граница сообщения — IsMessageComplete
+                    // (режим PipeTransmissionMode.Message), а не '\n' и не размер одного Read.
+                    byte[] chunk = new byte[64 * 1024];
+
+                    while (!token.IsCancellationRequested)
+                    {
+                        MemoryStream ms = new MemoryStream();
+                        bool tooLarge = false;
+
+                        while (true)
+                        {
+                            int bytesRead = await pipe.ReadAsync(chunk, 0, chunk.Length, token).ConfigureAwait(false);
+                            if (bytesRead <= 0)
+                            {
+                                // Клиент закрыл соединение
+                                return;
+                            }
+
+                            if (!tooLarge && ms.Length + bytesRead > BridgeConfig.MaxMessageBytes)
+                            {
+                                // H3: остаток кадра не вычитываем — сразу ответ и закрытие,
+                                // иначе сервер читает мегабайты впустую (и держит клиента).
+                                tooLarge = true;
+                                ms.SetLength(0);
+                                break;
+                            }
+
+                            ms.Write(chunk, 0, bytesRead);
+
+                            bool complete;
+                            try
+                            {
+                                complete = pipe.IsMessageComplete;
+                            }
+                            catch (IOException)
+                            {
+                                return;
+                            }
+
+                            if (complete) break;
+                        }
+
+                        // H3: превышение лимита — структурный ответ и закрытие соединения
+                        if (tooLarge)
+                        {
+                            string frameError = BuildErrorResponse(
+                                "FRAME_TOO_LARGE",
+                                "FrameTooLarge",
+                                "Request exceeds " + BridgeConfig.MaxMessageBytes + " bytes",
+                                null);
+                            byte[] frameBytes = BridgeConfig.Utf8.GetBytes(frameError);
+                            await pipe.WriteAsync(frameBytes, 0, frameBytes.Length, token).ConfigureAwait(false);
+                            await pipe.FlushAsync(token).ConfigureAwait(false);
+                            return;
+                        }
+
+                        string reqJson = BridgeConfig.Utf8.GetString(ms.ToArray()).Trim();
+                        if (reqJson.Length == 0) continue;
+
+                        string responseJson;
+                        try
+                        {
+                            responseJson = HandleRequest(reqJson, token);
+                        }
+                        catch (Exception ex)
+                        {
+                            // M3: не оставляем unobserved task exception
+                            BridgeLog.Error("HandleRequest", ex);
+                            responseJson = BuildErrorResponse(
+                                "INTERNAL_ERROR",
+                                "InternalError",
+                                "Internal bridge error while handling request",
+                                null);
+                        }
+
+                        byte[] respBytes = BridgeConfig.Utf8.GetBytes(responseJson);
+                        await pipe.WriteAsync(respBytes, 0, respBytes.Length, token).ConfigureAwait(false);
+                        await pipe.FlushAsync(token).ConfigureAwait(false);
+
+                        // Б9 (вариант A): один запрос = одно соединение.
+                        // Дожидаемся, пока клиент вычитает ответ, и отпускаем pipe.
+                        try { pipe.WaitForPipeDrain(); } catch { }
+                        return;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Штатная остановка моста
+                }
+                catch (IOException)
+                {
+                    // Клиент отключился (CLIENT_DISCONNECTED)
+                }
+                catch (Exception ex)
+                {
+                    BridgeLog.Error("ProcessClientAsync", ex);
+                }
+            }
+        }
+
+        private static string BuildErrorResponse(string code, string type, string message, object requestId, bool diagnostic = false, string executionState = null)
+        {
+            // Б6: лимиты заданы фабрикой; полезная нагрузка ошибки плоская — сбой здесь практический
+            // невозможен, а защитный fallback делал бы рекурсию BuildErrorResponse.
+            JavaScriptSerializer serializer = BridgeJson.CreateSerializer();
+            return serializer.Serialize(new Dictionary<string, object>
+            {
+                { "protocolVersion", BridgeConfig.ProtocolVersion },
+                { "requestId", requestId },
+                { "status", "error" },
+                {
+                    "error", new Dictionary<string, object>
+                    {
+                        { "code", code },
+                        { "type", type },
+                        { "message", message },
+                        { "diagnostic", diagnostic }
+                    }
+                },
+                { "result", null },
+                { "executionState", executionState }
+            });
+        }
+
+        private static string HandleRequest(string jsonLine, CancellationToken token)
+        {
+            // Б6: лимиты фабрики; RecursionLimit 100 — разбор запроса не должен падать на глубине.
+            JavaScriptSerializer serializer = BridgeJson.CreateSerializer();
+
+            // Б8: различаем невалидный JSON (INVALID_JSON) и корень не-объект (BAD_REQUEST).
+            object parsed;
+            try
+            {
+                parsed = serializer.DeserializeObject(jsonLine);
+            }
+            catch (Exception)
+            {
+                return BuildErrorResponse(
+                    "INVALID_JSON",
+                    "InvalidJson",
+                    "Failed to parse JSON request",
+                    null);
+            }
+
+            Dictionary<string, object> req = parsed as Dictionary<string, object>;
+            if (req == null)
+            {
+                return BuildErrorResponse(
+                    "BAD_REQUEST",
+                    "BadRequest",
+                    "Request root must be a JSON object",
+                    null);
+            }
+
+            // Б8: requestId обязателен — непустая строка.
+            object reqIdObj = req.ContainsKey("requestId") ? req["requestId"] : null;
+            if (!(reqIdObj is string) || ((string)reqIdObj).Length == 0)
+            {
+                return BuildErrorResponse(
+                    "BAD_REQUEST",
+                    "BadRequest",
+                    "requestId is required and must be a non-empty string",
+                    null);
+            }
+
+            bool diagnostic = req.ContainsKey("diagnostic") && req["diagnostic"] is bool && (bool)req["diagnostic"];
+
+            // Б8: protocolVersion обязателен — целое число.
+            if (!req.ContainsKey("protocolVersion") || req["protocolVersion"] == null)
+            {
+                return BuildErrorResponse(
+                    "BAD_REQUEST",
+                    "BadRequest",
+                    "protocolVersion is required",
+                    reqIdObj,
+                    diagnostic);
+            }
+
+            int protoVer;
+            try
+            {
+                protoVer = Convert.ToInt32(req["protocolVersion"], CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return BuildErrorResponse(
+                    "BAD_REQUEST",
+                    "BadRequest",
+                    "protocolVersion must be an integer",
+                    reqIdObj,
+                    diagnostic);
+            }
+
+            if (protoVer != BridgeConfig.ProtocolVersion)
+            {
+                return BuildErrorResponse(
+                    "PROTOCOL_VERSION_MISMATCH",
+                    "ProtocolVersionMismatch",
+                    "Unsupported protocol version: " + protoVer,
+                    reqIdObj,
+                    diagnostic);
+            }
+
+            // M2: V1-совместимость (method/command) удалена полностью — только action/uid.
+            // Б8: action обязателен — непустая строка; неизвестный обрабатывается в конце (UNKNOWN_ACTION).
+            string action = req.ContainsKey("action") ? req["action"] as string : null;
+            if (string.IsNullOrEmpty(action))
+            {
+                return BuildErrorResponse(
+                    "BAD_REQUEST",
+                    "BadRequest",
+                    "action is required",
+                    reqIdObj,
+                    diagnostic);
+            }
+
+            if (action == "ping")
+            {
+                return serializer.Serialize(new Dictionary<string, object>
+                {
+                    { "protocolVersion", BridgeConfig.ProtocolVersion },
+                    { "requestId", reqIdObj },
+                    { "status", "ok" },
+                    { "error", null },
+                    {
+                        "result", new Dictionary<string, object>
+                        {
+                            { "message", "pong" },
+                            { "pid", Process.GetCurrentProcess().Id },
+                            { "bridgeVersion", BridgeConfig.BridgeVersion },
+                            { "protocolVersion", BridgeConfig.ProtocolVersion },
+                            { "pipeName", BridgeConfig.PipeName },
+                            { "capabilities", new string[] { "ping", "version", "list_commands", "execute", "job_status" } }
+                        }
+                    },
+                    { "executionState", null }
+                });
+            }
+
+            if (action == "version")
+            {
+                return serializer.Serialize(new Dictionary<string, object>
+                {
+                    { "protocolVersion", BridgeConfig.ProtocolVersion },
+                    { "requestId", reqIdObj },
+                    { "status", "ok" },
+                    { "error", null },
+                    {
+                        "result", new Dictionary<string, object>
+                        {
+                            { "version", BridgeConfig.BridgeVersion },
+                            { "bridgeVersion", BridgeConfig.BridgeVersion },
+                            { "protocolVersion", BridgeConfig.ProtocolVersion },
+                            { "pid", Process.GetCurrentProcess().Id }
+                        }
+                    },
+                    { "executionState", null }
+                });
+            }
+
+            if (action == "list_commands")
+            {
+                // C1 + О1: единственный источник — GetTasks("functions") в UI-потоке.
+                // Fallback на JSON-кэши удалён (смешивал команды road/rail/pipes без разбора).
+                List<KeyValuePair<string, string>> tasks = null;
+                try
+                {
+                    tasks = UiDispatcher.Invoke(new Func<List<KeyValuePair<string, string>>>(() => {
+                        IApplicationHost h = ApplicationHost.Current;
+                        if (h == null || h.Plugins == null) return null;
+
+                        KeyValuePair<string, string>[] raw = h.Plugins.GetTasks("functions");
+                        if (raw == null) return null;
+
+                        List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
+                        foreach (KeyValuePair<string, string> t in raw)
+                        {
+                            // GetTasks возвращает KeyValuePair<assembly, uid> — нужен Value (uid)
+                            if (!string.IsNullOrEmpty(t.Value))
+                            {
+                                list.Add(new KeyValuePair<string, string>(t.Key, t.Value));
+                            }
+                        }
+                        return list;
+                    }), BridgeConfig.CommandTimeoutMs, token);
+                }
+                catch (Exception ex)
+                {
+                    BridgeLog.Error("list_commands(runtime)", ex);
+                }
+
+                HashSet<string> allow = Allowlist.Load();
+
+                // Дедупликация по uid (первая сборка выигрывает) + детерминированный порядок:
+                // сначала собственные команды моста, затем остальные по алфавиту.
+                // Иначе хвост словаря (>3000 UID) прячет bridge_*.
+                Dictionary<string, string> byUid = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (tasks != null)
+                {
+                    foreach (KeyValuePair<string, string> t in tasks)
+                    {
+                        if (!byUid.ContainsKey(t.Value)) byUid[t.Value] = t.Key;
+                    }
+                }
+
+                // Снимок assembly делается ДО удаления собственных команд из словаря,
+                // иначе у bridge_start/bridge_status в ответе assembly = null.
+                Dictionary<string, string> assemblyByUid = new Dictionary<string, string>(byUid, StringComparer.Ordinal);
+
+                List<string> ordered = new List<string>();
+                foreach (string own in new string[] { "bridge_start", "bridge_status" })
+                {
+                    if (byUid.Remove(own)) ordered.Add(own);
+                }
+
+                List<string> rest = new List<string>(byUid.Keys);
+                rest.Sort(StringComparer.Ordinal);
+                // v0.3.5 (п.4): allowed=true первыми (по алфавиту), затем остальные —
+                // allowlist-команды доступны клиенту даже при обрезке по MaxListedCommands.
+                List<string> allowedFirst = new List<string>();
+                List<string> notAllowed = new List<string>();
+                foreach (string uidEntry in rest)
+                {
+                    if (allow.Contains(uidEntry)) allowedFirst.Add(uidEntry);
+                    else notAllowed.Add(uidEntry);
+                }
+                ordered.AddRange(allowedFirst);
+                ordered.AddRange(notAllowed);
+
+                bool truncated = false;
+                int total = ordered.Count;
+                if (ordered.Count > BridgeConfig.MaxListedCommands)
+                {
+                    ordered = ordered.GetRange(0, BridgeConfig.MaxListedCommands);
+                    truncated = true;
+                }
+
+                List<object> commands = new List<object>(ordered.Count);
+                foreach (string uidEntry in ordered)
+                {
+                    string assembly;
+                    assemblyByUid.TryGetValue(uidEntry, out assembly);
+                    commands.Add(new Dictionary<string, object>
+                    {
+                        { "uid", uidEntry },
+                        { "assembly", assembly },
+                        { "allowed", allow.Contains(uidEntry) }
+                    });
+                }
+
+                List<string> warnings = new List<string>();
+                if (total == 0)
+                {
+                    warnings.Add("plugin registry is empty");
+                }
+
+                Dictionary<string, object> resultDict = new Dictionary<string, object>
+                {
+                    { "status", "ok" },
+                    { "source", "registry" },
+                    { "complete", !truncated },
+                    { "executionAvailabilityVerified", false },
+                    { "total", total },
+                    { "count", commands.Count },
+                    { "truncated", truncated },
+                    { "warnings", warnings },
+                    { "commands", commands }
+                };
+
+                return serializer.Serialize(new Dictionary<string, object>
+                {
+                    { "protocolVersion", BridgeConfig.ProtocolVersion },
+                    { "requestId", reqIdObj },
+                    { "status", "ok" },
+                    { "error", null },
+                    { "result", resultDict },
+                    { "executionState", null }
+                });
+            }
+
+            if (action == "job_status")
+            {
+                // v0.3.6: start/poll — состояние async-задачи. Читает AsyncJobs напрямую:
+                // без UiDispatcher и без _executeBusy (это не execute); sequential accept
+                // (request-per-connection) обслуживает его короткими запросами, пока UI
+                // занят длинной командой.
+                string jobId = req.ContainsKey("jobId") ? req["jobId"] as string : null;
+                if (string.IsNullOrEmpty(jobId))
+                {
+                    return BuildErrorResponse("BAD_REQUEST", "BadRequest", "jobId is required", reqIdObj, diagnostic);
+                }
+
+                // v0.3.7 (§3.2 ТЗ_037): TTL-очистка вынесена в CleanupExpiredJobs —
+                // вызывается и здесь, и в StartAsyncJob (иначе при отсутствии опросов
+                // AsyncJobs растёт бесконечно).
+                DateTime nowUtc = DateTime.UtcNow;
+                CleanupExpiredJobs(nowUtc);
+
+                AsyncJobState job;
+                if (!AsyncJobs.TryGetValue(jobId, out job))
+                {
+                    return BuildErrorResponse("JOB_NOT_FOUND", "JobNotFound", "unknown or expired jobId", reqIdObj, diagnostic);
+                }
+
+                long elapsedMs = (long)((job.State >= AsyncJobState.Done ? job.CompletedUtc : nowUtc) - job.StartedUtc).TotalMilliseconds;
+                if (elapsedMs < 0) elapsedMs = 0;
+
+                object jobResult;
+                string jobExecState;
+                if (job.State == AsyncJobState.Queued || job.State == AsyncJobState.Running)
+                {
+                    jobResult = new Dictionary<string, object>
+                    {
+                        { "state", job.State == AsyncJobState.Queued ? "QUEUED" : "RUNNING" },
+                        { "startedUtc", job.StartedUtc.ToString("o", CultureInfo.InvariantCulture) },
+                        { "elapsedMs", elapsedMs }
+                    };
+                    // RUNNING: команда выполняется в UI (sync-семантика: занятость UI-потока);
+                    // QUEUED: ещё не началась — executionState не известен.
+                    jobExecState = job.State == AsyncJobState.Running ? "TIMED_OUT_RUNNING" : null;
+                }
+                else if (job.State == AsyncJobState.Done)
+                {
+                    jobResult = new Dictionary<string, object>
+                    {
+                        { "state", "DONE" },
+                        { "envelope", job.Envelope },
+                        { "elapsedMs", elapsedMs }
+                    };
+                    jobExecState = "COMPLETED";
+                }
+                else
+                {
+                    jobResult = new Dictionary<string, object>
+                    {
+                        { "state", "ERROR" },
+                        { "code", job.ErrorCode },
+                        { "type", job.ErrorType },
+                        { "message", job.ErrorMessage },
+                        { "elapsedMs", elapsedMs }
+                    };
+                    jobExecState = "FAILED";
+                }
+
+                return serializer.Serialize(new Dictionary<string, object>
+                {
+                    { "protocolVersion", BridgeConfig.ProtocolVersion },
+                    { "requestId", reqIdObj },
+                    { "status", "ok" },
+                    { "error", null },
+                    { "result", jobResult },
+                    { "executionState", jobExecState }
+                });
+            }
+
+            if (action == "execute")
+            {
+                // M2: V1-совместимость (command) удалена — только uid
+                string uid = req.ContainsKey("uid") ? req["uid"] as string : null;
+                if (string.IsNullOrEmpty(uid))
+                {
+                    // Б8: код INVALID_REQUEST удалён — только BAD_REQUEST
+                    return BuildErrorResponse("BAD_REQUEST", "BadRequest", "uid is required", reqIdObj, diagnostic);
+                }
+
+                // О2: execute разрешён только для UID из allowlist.
+                // v0.3.5 (п.5): путь allowlist не раскрываем (security — имя пользователя).
+                if (!Allowlist.Load().Contains(uid))
+                {
+                    return BuildErrorResponse(
+                        "NOT_ALLOWED",
+                        "NotAllowed",
+                        "command not in allowlist",
+                        reqIdObj,
+                        diagnostic);
+                }
+
+                // M1: args необязателен; отсутствие/null = пустой список.
+                // JavaScriptSerializer отдаёт JSON-массив как object[], поэтому принимаем и Array.
+                ArrayList argsList = new ArrayList();
+                if (req.ContainsKey("args") && req["args"] != null)
+                {
+                    object rawArgs = req["args"];
+                    if (rawArgs is ArrayList)
+                    {
+                        argsList = (ArrayList)rawArgs;
+                    }
+                    else if (rawArgs is Array)
+                    {
+                        argsList = new ArrayList((Array)rawArgs);
+                    }
+                    else
+                    {
+                        return BuildErrorResponse(
+                            "INVALID_ARGS",
+                            "InvalidArguments",
+                            "Argument list must be an array",
+                            reqIdObj);
+                    }
+                }
+
+                if (argsList.Count > BridgeConfig.MaxArgs)
+                {
+                    return BuildErrorResponse(
+                        "TOO_MANY_ARGS",
+                        "TooManyArguments",
+                        "Arguments count exceeds limit of " + BridgeConfig.MaxArgs,
+                        reqIdObj);
+                }
+
+                // Б8: каждый элемент args — плоский скаляр; вложенные объекты/массивы → INVALID_ARGS.
+                // JavaScriptSerializer даёт из JSON только перечисленные типы + ArrayList/Dictionary.
+                object[] invokeArgs = new object[argsList.Count];
+                for (int i = 0; i < argsList.Count; i++)
+                {
+                    object item = argsList[i];
+                    if (item == null || item is string || item is bool || item is int || item is long || item is double || item is float)
+                    {
+                        invokeArgs[i] = item;
+                        continue;
+                    }
+                    if (item is decimal)
+                    {
+                        // Б8: decimal приводится к double явно, не оставляем как decimal
+                        invokeArgs[i] = (double)(decimal)item;
+                        continue;
+                    }
+                        return BuildErrorResponse(
+                        "INVALID_ARGS",
+                        "InvalidArguments",
+                        "args[" + i + "] must be a scalar (string, number, boolean or null); nested objects and arrays are rejected",
+                        reqIdObj,
+                        diagnostic);
+                }
+
+                // v0.3.6: async execute (start/poll). Немедленный ответ {jobId, state=QUEUED};
+                // делегат ставится в UI-очередь без ожидания. BRIDGE_BUSY не используется:
+                // async-задача не занимает гейт (sync execute по-прежнему доступен, UI
+                // сериализует их естественным образом). timeoutMs для async игнорируется.
+                bool isAsync = req.ContainsKey("async") && req["async"] is bool && (bool)req["async"];
+                if (isAsync)
+                {
+                    return StartAsyncJob(reqIdObj, diagnostic, uid, invokeArgs, serializer);
+                }
+
+                // Таймаут можно поднять на один запрос (создание/открытие проекта
+                // идёт дольше 60 с: распаковка шаблона + загрузка модели).
+                int executeTimeoutMs = BridgeConfig.ExecuteTimeoutMs;
+                if (req.ContainsKey("timeoutMs") && req["timeoutMs"] != null)
+                {
+                    int requested;
+                    try
+                    {
+                        requested = Convert.ToInt32(req["timeoutMs"], CultureInfo.InvariantCulture);
+                    }
+                    catch (Exception)
+                    {
+                        return BuildErrorResponse(
+                            "INVALID_ARGS",
+                            "InvalidArguments",
+                            "timeoutMs must be an integer",
+                            reqIdObj);
+                    }
+
+                    if (requested < 1000 || requested > BridgeConfig.MaxExecuteTimeoutMs)
+                    {
+                        return BuildErrorResponse(
+                            "INVALID_ARGS",
+                            "InvalidArguments",
+                            "timeoutMs must be between 1000 and " + BridgeConfig.MaxExecuteTimeoutMs,
+                            reqIdObj);
+                    }
+
+                    executeTimeoutMs = requested;
+                }
+
+                // B1 State machine & Execution (R1: без Task.Run, без EndInvoke)
+                // Б1: Interlocked-гейт — один execute за раз; параллельный запрос → BRIDGE_BUSY
+                // (safe-to-retry, клиент уже знает этот код). После TIMED_OUT_RUNNING гейт
+                // освобождается: повтор всё равно запрещён контрактом ("не повторять"), а
+                // вечно занятый гейт при зависшей команде блокировал бы мост навсегда.
+                if (Interlocked.CompareExchange(ref _executeBusy, 1, 0) != 0)
+                {
+                    return BuildErrorResponse(
+                        "BRIDGE_BUSY",
+                        "BridgeBusy",
+                        "Another command is currently executing; it is safe to retry later",
+                        reqIdObj,
+                        diagnostic);
+                }
+
+                TaskExecutionState taskState = TaskExecutionState.QUEUED;
+                ClientWaitState clientState = ClientWaitState.PENDING;
+
+                object rawResult = null;
+                Exception executionEx = null;
+
+                object[] executeResult = new object[1];
+                try
+                {
+                    UiDispatchStatus status = UiDispatcher.Post(
+                        () => {
+                            IApplicationHost h = ApplicationHost.Current;
+                            if (h == null || h.Plugins == null)
+                            {
+                                throw new BridgeUnavailableException("Plugins manager is not available");
+                            }
+                            executeResult[0] = h.Plugins.Execute(uid, invokeArgs);
+                        },
+                        executeTimeoutMs,
+                        token);
+
+                    switch (status)
+                    {
+                        case UiDispatchStatus.COMPLETED:
+                            rawResult = executeResult[0];
+                            taskState = TaskExecutionState.COMPLETED;
+                            clientState = ClientWaitState.RETURNED;
+                            break;
+
+                        case UiDispatchStatus.TIMED_OUT_RUNNING:
+                            taskState = TaskExecutionState.RUNNING;
+                            clientState = ClientWaitState.TIMED_OUT_RUNNING;
+                            executionEx = new TimeoutException(
+                                "Command execution timed out after " + executeTimeoutMs + "ms");
+                            break;
+
+                        case UiDispatchStatus.TIMED_OUT_NOT_STARTED:
+                            taskState = TaskExecutionState.QUEUED;
+                            clientState = ClientWaitState.TIMED_OUT_NOT_STARTED;
+                            executionEx = new TimeoutException(
+                                "Command was not started within " + executeTimeoutMs + "ms");
+                            break;
+
+                        default:
+                            taskState = TaskExecutionState.FAILED;
+                            clientState = ClientWaitState.CLIENT_DISCONNECTED;
+                            executionEx = new OperationCanceledException("Bridge is stopping");
+                            break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    executionEx = ex;
+                    taskState = TaskExecutionState.FAILED;
+                    clientState = ClientWaitState.RETURNED;
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _executeBusy, 0);
+                }
+
+                // B1: маппинг состояния; каждая ветка таймаута выставляет clientState явно
+                string execStateStr;
+                if (taskState == TaskExecutionState.COMPLETED) execStateStr = "COMPLETED";
+                else if (taskState == TaskExecutionState.FAILED) execStateStr = "FAILED";
+                else if (taskState == TaskExecutionState.QUEUED) execStateStr = "TIMED_OUT_NOT_STARTED";
+                else if (taskState == TaskExecutionState.RUNNING) execStateStr = "TIMED_OUT_RUNNING";
+                else if (clientState == ClientWaitState.CLIENT_DISCONNECTED) execStateStr = "CLIENT_DISCONNECTED";
+                else execStateStr = "INTERNAL_ERROR";
+
+                if (executionEx != null)
+                {
+                    // v0.3.7 (§3.1 ТЗ_037): inline-классификатор заменён вызовом общего
+                    // ClassifyExecutionException (тот же порядок: MessageException →
+                    // OperationCanceled → FileNotFound → ArgumentException-"not found" →
+                    // обёртка Robur → Timeout → BridgeUnavailable → INTERNAL_ERROR).
+                    // Б4: классификация строго по типу (с обходом базовых типов), без
+                    // exMsg.Contains — любое совпадение подстроки даёт ложный код.
+                    string code;
+                    string type;
+                    string message;
+                    ClassifyExecutionException(executionEx, uid, out code, out type, out message);
+                    if (diagnostic)
+                    {
+                        // H4: полный текст (stack trace, аргументы) — только при diagnostic=true
+                        message = executionEx.ToString() + " [diagnostic: true]";
+                    }
+
+                    return BuildErrorResponse(code, type, message, reqIdObj, diagnostic, execStateStr);
+                }
+
+                // Структурированная ошибка от bridge-команды (bonus): Robur оборачивает исключения
+                // [cmd]-методов в обфусцированную обёртку (имя типа в runtime нечитаемо), поэтому
+                // точные коды отдаются не через throw, а результатом {status:"error", code, message}.
+                if (rawResult is IDictionary errDict &&
+                    errDict.Contains("status") &&
+                    string.Equals(errDict["status"] as string, "error", StringComparison.Ordinal) &&
+                    errDict.Contains("code"))
+                {
+                    string errCode = (errDict["code"] ?? "INTERNAL_ERROR").ToString();
+                    string errType = errCode == "PROJECT_NOT_FOUND" ? "ProjectNotFound" : "CommandError";
+                    string errMsg = errDict.Contains("message") && errDict["message"] != null
+                        ? errDict["message"].ToString()
+                        : "Command '" + uid + "' failed";
+                    return BuildErrorResponse(errCode, errType, errMsg, reqIdObj, diagnostic, "COMPLETED");
+                }
+
+                // B2 + О3: конверт результата {value, valueType, serializationStatus}
+                Dictionary<string, object> resultEnvelope = BuildResultEnvelope(rawResult);
+
+                // Б6: явный лимит длины JSON и отдельный код при сбое сериализации.
+                try
+                {
+                    return BridgeJson.Serialize(new Dictionary<string, object>
+                    {
+                        { "protocolVersion", BridgeConfig.ProtocolVersion },
+                        { "requestId", reqIdObj },
+                        { "status", "ok" },
+                        { "error", null },
+                        { "result", resultEnvelope },
+                        { "executionState", execStateStr }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    BridgeLog.Error("SerializeResult", ex);
+                    return BridgeJson.Serialize(new Dictionary<string, object>
+                    {
+                        { "protocolVersion", BridgeConfig.ProtocolVersion },
+                        { "requestId", reqIdObj },
+                        { "status", "error" },
+                        {
+                            "error", new Dictionary<string, object>
+                            {
+                                { "code", "RESULT_SERIALIZATION_FAILED" },
+                                { "type", "ResultSerializationFailed" },
+                                { "message", "Command '" + uid + "' completed, but its result could not be serialized" },
+                                { "diagnostic", diagnostic }
+                            }
+                        },
+                        { "result", null },
+                        { "executionState", "COMPLETED" }
+                    });
+                }
+            }
+
+            return BuildErrorResponse(
+                "UNKNOWN_ACTION",
+                "UnknownAction",
+                "Unknown action: " + action,
+                reqIdObj,
+                diagnostic);
+        }
+
+        /// <summary>
+        /// v0.3.6: async execute (start/poll). Ставит делегат в UI-очередь без ожидания,
+        /// немедленно отвечает {jobId, state=QUEUED}. Вызывается только из execute-ветки
+        /// после валидации uid/allowlist/args (та же валидация, что у sync).
+        /// </summary>
+        private static string StartAsyncJob(object reqIdObj, bool diagnostic, string uid, object[] invokeArgs, JavaScriptSerializer serializer)
+        {
+            string jobId = Guid.NewGuid().ToString("N");
+            AsyncJobState job = new AsyncJobState();
+            job.Diagnostic = diagnostic;
+
+            MethodInvoker del = delegate
+            {
+                Interlocked.Exchange(ref job.State, AsyncJobState.Running);
+                try
+                {
+                    IApplicationHost h = ApplicationHost.Current;
+                    if (h == null || h.Plugins == null)
+                    {
+                        throw new BridgeUnavailableException("Plugins manager is not available");
+                    }
+                    object rawResult = h.Plugins.Execute(uid, invokeArgs);
+
+                    // Структурированная ошибка bridge-команды ({status:error, code, message}) —
+                    // тот же контракт, что sync execute: не конверт, а код ошибки
+                    // (PROJECT_NOT_FOUND / PROJECT_NOT_TRUSTED и т.п.).
+                    IDictionary errDict = rawResult as IDictionary;
+                    if (errDict != null && errDict.Contains("status") &&
+                        string.Equals(errDict["status"] as string, "error", StringComparison.Ordinal) &&
+                        errDict.Contains("code"))
+                    {
+                        job.ErrorCode = (errDict["code"] ?? "INTERNAL_ERROR").ToString();
+                        job.ErrorType = job.ErrorCode == "PROJECT_NOT_FOUND" ? "ProjectNotFound" : "CommandError";
+                        job.ErrorMessage = errDict.Contains("message") && errDict["message"] != null
+                            ? errDict["message"].ToString()
+                            : "Command '" + uid + "' failed";
+                        job.ExecutionState = AsyncJobState.ExecFailed;
+                        // v0.3.8 (§3.0 ТЗ_038): publishing-семантика — ВСЕ метаданные (в т.ч.
+                        // CompletedUtc) записываются ДО volatile-публикации State. Иначе в
+                        // микросекундном окне между State=Done и finally CompletedUtc=UtcNow
+                        // CleanupExpiredJobs видел State>=Done и CompletedUtc=MinValue →
+                        // (UtcNow-MinValue) >> TTL → задача удалялась, клиент получал
+                        // JOB_NOT_FOUND на успешную операцию.
+                        job.CompletedUtc = DateTime.UtcNow;
+                        Interlocked.Exchange(ref job.State, AsyncJobState.Error);
+                    }
+                    else
+                    {
+                        job.Envelope = BuildResultEnvelope(rawResult);
+                        job.ExecutionState = AsyncJobState.ExecCompleted;
+                        job.CompletedUtc = DateTime.UtcNow;                          // ← ДО State (§3.0)
+                        Interlocked.Exchange(ref job.State, AsyncJobState.Done);     // ← публикация
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Классификация — единая с sync-веткой (v0.3.7 §3.1).
+                    string code, type, message;
+                    ClassifyExecutionException(ex, uid, out code, out type, out message);
+                    if (diagnostic)
+                    {
+                        // Как в sync: diagnostic=true отдаёт полный ex.ToString()
+                        message = ex.ToString() + " [diagnostic: true]";
+                    }
+                    job.ErrorCode = code;
+                    job.ErrorType = type;
+                    job.ErrorMessage = message;
+                    job.ExecutionState = AsyncJobState.ExecFailed;
+                    job.CompletedUtc = DateTime.UtcNow;                              // ← ДО State (§3.0)
+                    Interlocked.Exchange(ref job.State, AsyncJobState.Error);        // ← публикация
+                }
+                // v0.3.8 (§3.0 ТЗ_038): finally { job.CompletedUtc = ... } удалён —
+                // CompletedUtc теперь в каждой ветке завершения ДО публикации State.
+            };
+
+            // v0.3.7 (§3.2 ТЗ_037): TTL-очистка также перед регистрацией новой задачи —
+            // агент может не опрашивать job_status, тогда без этого вызова AsyncJobs рос бы.
+            CleanupExpiredJobs(DateTime.UtcNow);
+
+            // Регистрация ДО BeginInvoke: job_status может опрашивать сразу после ответа.
+            AsyncJobs[jobId] = job;
+            try
+            {
+                ISynchronizeInvoke sync = UiDispatcher.ResolveSync();
+                sync.BeginInvoke(del, null);
+            }
+            catch (Exception ex)
+            {
+                AsyncJobState removed;
+                AsyncJobs.TryRemove(jobId, out removed);
+                BridgeLog.Error("async execute: BeginInvoke failed", ex);
+                return BuildErrorResponse(
+                    "BRIDGE_UNAVAILABLE",
+                    "BridgeUnavailable",
+                    "UI dispatch failed: " + ex.Message,
+                    reqIdObj,
+                    diagnostic);
+            }
+
+            return serializer.Serialize(new Dictionary<string, object>
+            {
+                { "protocolVersion", BridgeConfig.ProtocolVersion },
+                { "requestId", reqIdObj },
+                { "status", "ok" },
+                { "error", null },
+                {
+                    "result", new Dictionary<string, object>
+                    {
+                        { "jobId", jobId },
+                        { "state", "QUEUED" }
+                    }
+                },
+                { "executionState", null }
+            });
+        }
+
+        /// <summary>
+        /// v0.3.7 (§3.2 ТЗ_037): TTL-очистка завершённых заданий (DONE/ERROR), у которых
+        /// CompletedUtc старше AsyncJobTtlMs. QUEUED/RUNNING по TTL не удаляются никогда —
+        /// только с процессом моста. Conditional Remove удаляет именно прочитанный экземпляр:
+        /// если ключ был заменён более новой записью, она не пострадает.
+        /// v0.3.8 (§3.0 ТЗ_038): guard CompletedUtc != MinValue — защита-in-depth на случай,
+        /// если будущая ветка завершения выставит State без CompletedUtc: MinValue дало бы
+        /// (UtcNow-MinValue) >> TTL и мгновенное удаление только что завершённой задачи;
+        /// с guard'ом такая задача просто проживёт дольше TTL, но не потеряется.
+        /// </summary>
+        private static void CleanupExpiredJobs(DateTime nowUtc)
+        {
+            foreach (KeyValuePair<string, AsyncJobState> kv in AsyncJobs)
+            {
+                AsyncJobState stale = kv.Value;
+                if (stale.State >= AsyncJobState.Done &&
+                    stale.CompletedUtc != DateTime.MinValue &&
+                    (nowUtc - stale.CompletedUtc).TotalMilliseconds > BridgeConfig.AsyncJobTtlMs)
+                {
+                    ((ICollection<KeyValuePair<string, AsyncJobState>>)AsyncJobs)
+                        .Remove(new KeyValuePair<string, AsyncJobState>(kv.Key, stale));
+                }
+            }
+        }
+
+        /// <summary>
+        /// v0.3.7 (§3.1 ТЗ_037): единый классификатор исключений выполнения для sync и async.
+        /// Порядок: MessageException → OperationCanceled → FileNotFound →
+        /// ArgumentException-"not found" → обёртка Robur ("Plugin executing exception:") →
+        /// Timeout → BridgeUnavailable → INTERNAL_ERROR. diagnostic применяется снаружи
+        /// (в sync: ex.ToString() + " [diagnostic: true]" при diagnostic=true).
+        /// </summary>
+        private static void ClassifyExecutionException(Exception executionEx, string uid, out string code, out string type, out string message)
+        {
+            string exMsg = executionEx.Message ?? "";
+            string safeMessage = "Command '" + uid + "' failed";
+
+            if (HasTypeInHierarchy(executionEx, "MessageException"))
+            {
+                code = "COMMAND_LOCKED_OR_REJECTED";
+                type = "CommandLockedOrRejected";
+                message = TruncateText(exMsg, 2000);
+                return;
+            }
+            if (executionEx is OperationCanceledException)
+            {
+                code = "COMMAND_CANCELLED";
+                type = "CommandCancelled";
+                message = TruncateText(exMsg, 2000);
+                return;
+            }
+            if (executionEx is FileNotFoundException)
+            {
+                code = "PROJECT_NOT_FOUND";
+                type = "ProjectNotFound";
+                message = TruncateText(exMsg, 2000);
+                return;
+            }
+            if (executionEx.GetType() == typeof(ArgumentException) && exMsg.Contains("not found"))
+            {
+                code = "COMMAND_NOT_FOUND";
+                type = "CommandNotFound";
+                message = exMsg;
+                return;
+            }
+            if (exMsg.StartsWith("Plugin executing exception:", StringComparison.Ordinal))
+            {
+                code = "PLUGIN_EXECUTION_FAILED";
+                type = "PluginExecutionFailed";
+                message = safeMessage;
+                return;
+            }
+            if (executionEx is TimeoutException)
+            {
+                code = "COMMAND_TIMEOUT";
+                type = "CommandTimeout";
+                message = exMsg;
+                return;
+            }
+            if (executionEx is BridgeUnavailableException)
+            {
+                code = "BRIDGE_UNAVAILABLE";
+                type = "BridgeUnavailable";
+                message = exMsg;
+                return;
+            }
+            code = "INTERNAL_ERROR";
+            type = "InternalError";
+            message = safeMessage;
+        }
+
+        private sealed class SanitizeState
+        {
+            public readonly HashSet<object> Active = new HashSet<object>();
+            public int Count;
+            // О3: признаки для serializationStatus конверта результата
+            public bool Truncated;
+            public bool Unsupported;
+        }
+
+        // Б4: проверка типа исключения по всей цепочке базовых типов
+        private static bool HasTypeInHierarchy(Exception ex, string typeName)
+        {
+            for (Type t = ex.GetType(); t != null; t = t.BaseType)
+            {
+                if (string.Equals(t.Name, typeName, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        private static string TruncateText(string text, int maxLength)
+        {
+            if (text == null || text.Length <= maxLength) return text;
+            return text.Substring(0, maxLength);
+        }
+
+        /// <summary>
+        /// О3: result execute — конверт {value, valueType, serializationStatus}.
+        /// valueType — полное имя типа исходного объекта ДО sanitize; serializationStatus:
+        /// ok — примитив/коллекция/словарь/известный тип, truncated — сработал бюджет или
+        /// глубина, unsupported — неизвестный тип (внутри value лежит {valueType,
+        /// serializationStatus: "unsupported"} с указанием места).
+        /// </summary>
+        private static Dictionary<string, object> BuildResultEnvelope(object rawResult)
+        {
+            SanitizeState state = new SanitizeState();
+            object value = SanitizeObjectRecursive(rawResult, 0, state);
+            string status = state.Unsupported ? "unsupported" : (state.Truncated ? "truncated" : "ok");
+            return new Dictionary<string, object>
+            {
+                { "value", value },
+                { "valueType", rawResult == null ? null : rawResult.GetType().FullName },
+                { "serializationStatus", status }
+            };
+        }
+
+        private static object SanitizeObjectRecursive(object obj, int depth, SanitizeState state)
+        {
+            if (obj == null) return null;
+
+            // B2: глобальный бюджет элементов на весь ответ, а не на каждую коллекцию
+            if (++state.Count > BridgeConfig.MaxSerializeItems)
+            {
+                state.Truncated = true;
+                return "[Truncated]";
+            }
+
+            if (obj is string || obj is bool || obj is byte || obj is sbyte || obj is short || obj is ushort || obj is int || obj is uint || obj is long || obj is ulong)
+            {
+                return obj;
+            }
+
+            // B2: DateTime/Guid/enum — по чётким правилам, а не "unsupported"
+            if (obj is DateTime)
+            {
+                return ((DateTime)obj).ToString("o", CultureInfo.InvariantCulture);
+            }
+
+            if (obj is Guid)
+            {
+                return ((Guid)obj).ToString("D");
+            }
+
+            Type objType = obj.GetType();
+            if (objType.IsEnum)
+            {
+                return obj.ToString();
+            }
+
+            if (obj is float)
+            {
+                float f = (float)obj;
+                if (float.IsNaN(f)) return "NaN";
+                if (float.IsPositiveInfinity(f)) return "Infinity";
+                if (float.IsNegativeInfinity(f)) return "-Infinity";
+                return f;
+            }
+
+            if (obj is double)
+            {
+                double d = (double)obj;
+                if (double.IsNaN(d)) return "NaN";
+                if (double.IsPositiveInfinity(d)) return "Infinity";
+                if (double.IsNegativeInfinity(d)) return "-Infinity";
+                return d;
+            }
+
+            if (obj is decimal) return obj;
+
+            if (depth >= BridgeConfig.MaxSerializeDepth)
+            {
+                state.Truncated = true;
+                return "[Max Depth Reached]";
+            }
+
+            if (obj is byte[])
+            {
+                byte[] bytes = (byte[])obj;
+                if (bytes.Length <= 1024)
+                {
+                    return Convert.ToBase64String(bytes);
+                }
+                return "[ByteArray " + bytes.Length + " bytes]";
+            }
+
+            // Проверка на циклы по текущей ветке обхода
+            bool track = !objType.IsValueType;
+            if (track)
+            {
+                if (state.Active.Contains(obj))
+                {
+                    state.Truncated = true;
+                    return "[Cyclic Reference]";
+                }
+                state.Active.Add(obj);
+            }
+
+            try
+            {
+                if (obj is Array)
+                {
+                    Array arr = (Array)obj;
+                    if (arr.Length > BridgeConfig.MaxSerializeItems)
+                    {
+                        state.Truncated = true;
+                        return "[Array Truncated]";
+                    }
+                    List<object> list = new List<object>();
+                    foreach (object item in arr)
+                    {
+                        list.Add(SanitizeObjectRecursive(item, depth + 1, state));
+                    }
+                    return list.ToArray();
+                }
+
+                if (obj is IList)
+                {
+                    IList ilist = (IList)obj;
+                    if (ilist.Count > BridgeConfig.MaxSerializeItems)
+                    {
+                        state.Truncated = true;
+                        return "[List Truncated]";
+                    }
+                    List<object> list = new List<object>();
+                    foreach (object item in ilist)
+                    {
+                        list.Add(SanitizeObjectRecursive(item, depth + 1, state));
+                    }
+                    return list;
+                }
+
+                if (obj is IDictionary)
+                {
+                    IDictionary idict = (IDictionary)obj;
+                    Dictionary<string, object> dict = new Dictionary<string, object>();
+                    int count = 0;
+                    foreach (DictionaryEntry entry in idict)
+                    {
+                        if (count++ > BridgeConfig.MaxSerializeItems) break;
+                        string keyStr = entry.Key != null ? entry.Key.ToString() : "null";
+                        dict[keyStr] = SanitizeObjectRecursive(entry.Value, depth + 1, state);
+                    }
+                    return dict;
+                }
+            }
+            finally
+            {
+                if (track)
+                {
+                    state.Active.Remove(obj);
+                }
+            }
+
+            // Неизвестный тип по спецификации B2
+            state.Unsupported = true;
+            return new Dictionary<string, object>
+            {
+                { "valueType", objType.FullName },
+                { "serializationStatus", "unsupported" }
+            };
+        }
+    }
+}

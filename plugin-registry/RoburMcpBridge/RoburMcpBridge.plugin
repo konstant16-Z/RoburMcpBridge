@@ -1,0 +1,35 @@
+{
+  "assemblies": {
+    "RoburMcpBridge": {
+      "assembly": "RoburMcpBridge.dll, RoburMcpBridge.ModulePluginHost"
+    }
+  },
+  "broadcasts": {
+    "assembly_loaded": "bridge_start",
+    "projectopened": "bridge_start"
+  },
+  "actions": {
+    "id_bridge_start": {
+      "cmd": "bridge_start",
+      "title": "MCP: запустить мост"
+    },
+    "id_bridge_status": {
+      "cmd": "bridge_status",
+      "title": "MCP: статус моста"
+    }
+  },
+  "menubars": {
+    "rbproj": {
+      "items": [
+        {
+          "id": "bridge_menu",
+          "title": "MCP",
+          "items": [
+            "id_bridge_start",
+            "id_bridge_status"
+          ]
+        }
+      ]
+    }
+  }
+}
