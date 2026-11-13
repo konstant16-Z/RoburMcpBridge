@@ -32,6 +32,11 @@ Copy-Item obj\v038\RoburMcpBridge.dll, obj\v038\RoburMcpBridge.plugin -Destinati
    `bridge_start`, `bridge_status`, `updategui`.
    *Для проб с проектами* — bonus, не в исходном ТЗ (отчёты 18/20), команды меняют
    состояние — добавлять осознанно: `bridge_env`, `bridge_project_open`, `bridge_project_create`.
+   *v0.3.9, project_* tools* — команды меняют структуру проекта, добавлять осознанно:
+   `bridge_project_get_active`, `bridge_project_list_models`, `bridge_project_activate_item`,
+   `bridge_project_save`, `bridge_project_create_model`, `bridge_project_create_folder`.
+   `project_delete_item` (удаление элементов проекта) **не портирован** — destructive,
+   в allowlist v0.3.9 не входит (ТЗ v0.3.9 §6).
 3. MCP-сервер: `python -m robur_mcp.server` (зависимости: `mcp>=2,<3`, `pywin32`, `psutil`).
    Выбор экземпляра Robur: `--pid <pid>` | `--pipe <имя>` | переменная `ROBUR_MCP_PIPE`;
    при нескольких живых Robur без выбора — `BridgeAmbiguous`.
