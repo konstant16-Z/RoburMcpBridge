@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeConfig (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+// RoburMcpBridge — BridgeConfig (v0.4.0; аудит v0.3.9 по ТЗ v0.4.0)
 using System.Diagnostics;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -10,10 +10,13 @@ namespace RoburMcpBridge
     internal static class BridgeConfig
     {
         public static readonly string PipeName = "Topomatic.RoburMcpBridge." + Process.GetCurrentProcess().Id + ".v1";
-        public const string BridgeVersion = "0.3.8";
+        public const string BridgeVersion = "0.4.0";
         public const int ProtocolVersion = 1;
         public const int MaxMessageBytes = 1024 * 1024;
         public const int MaxArgs = 64;
+        // ТЗ v0.4.0 H4.2: предел длины одной строки в санитайзере — защита от
+        // гигантских строк в ответе (потеря данных / INTERNAL_ERROR на сериализации).
+        public const int MaxStringLength = 64 * 1024;
         public const int MaxListedCommands = 20000;
         public const int ExecuteTimeoutMs = 60000;
         public const int MaxExecuteTimeoutMs = 300000;

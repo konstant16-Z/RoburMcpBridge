@@ -207,6 +207,7 @@ namespace RoburMcpBridge
         private static async Task ServerLoopAsync(CancellationToken token)
         {
             bool registryPublished = false;
+            int registryPublishAttempts = 0;
 
             while (!token.IsCancellationRequested)
             {
@@ -238,11 +239,26 @@ namespace RoburMcpBridge
 
                     // Запрет №22: реестр публикуется только ПОСЛЕ создания пайпа,
                     // иначе клиент увидит запись и получит "файл не найден" при подключении.
+                    // ТЗ v0.4.0 H3: PublishEntry возвращает bool; при неудаче — burst-повторы
+                    // (3 × 1 с) прямо здесь: без записи в реестре клиент не подключится, и
+                    // следующая итерация цикла не наступит; далее повтор на каждой итерации.
                     if (!registryPublished)
                     {
-                        BridgeLog.Info("pipe created: " + BridgeConfig.PipeName);
-                        RegistryManager.PublishEntry();
-                        registryPublished = true;
+                        if (registryPublishAttempts == 0)
+                        {
+                            BridgeLog.Info("pipe created: " + BridgeConfig.PipeName);
+                        }
+
+                        for (int attempt = 1; attempt <= 3 && !registryPublished; attempt++)
+                        {
+                            registryPublishAttempts++;
+                            registryPublished = RegistryManager.PublishEntry();
+                            if (!registryPublished)
+                            {
+                                BridgeLog.Warn("registry publish failed (attempt " + registryPublishAttempts + ") — retrying in 1 s");
+                                Task.Delay(1000).Wait();
+                            }
+                        }
                     }
 
                     var waitTask = Task.Factory.FromAsync(
@@ -440,6 +456,27 @@ namespace RoburMcpBridge
             });
         }
 
+        // v0.3.9 (ТЗ_039 §3): точный type для структурированных кодов bridge-команд —
+        // один маппинг для sync- и async-веток execute вместо дублированных тернарников.
+        private static string ErrorTypeForCode(string code)
+        {
+            switch (code)
+            {
+                case "PROJECT_NOT_FOUND": return "ProjectNotFound";
+                case "PROJECT_NOT_OPENED": return "ProjectNotOpened";
+                case "PROJECT_OPEN_FAILED": return "ProjectOpenFailed";      // ТЗ v0.4.0 M4
+                case "PROJECT_CREATE_FAILED": return "ProjectCreateFailed";  // ТЗ v0.4.0 M4
+                case "PROJECT_NOT_TRUSTED": return "ProjectNotTrusted";      // ТЗ v0.4.0 L3
+                case "ITEM_NOT_FOUND": return "ItemNotFound";
+                case "ITEM_AMBIGUOUS": return "ItemAmbiguous";
+                case "ACTIVATE_FAILED": return "ActivateFailed";             // ТЗ v0.4.0 M5
+                case "SAVE_FAILED": return "SaveFailed";
+                case "MODEL_CREATE_FAILED": return "ModelCreateFailed";
+                case "UI_BUSY": return "UiBusy";                             // ТЗ v0.4.0 M9
+                default: return "CommandError";
+            }
+        }
+
         private static string HandleRequest(string jsonLine, CancellationToken token)
         {
             // Б6: лимиты фабрики; RecursionLimit 100 — разбор запроса не должен падать на глубине.
@@ -548,7 +585,10 @@ namespace RoburMcpBridge
                             { "bridgeVersion", BridgeConfig.BridgeVersion },
                             { "protocolVersion", BridgeConfig.ProtocolVersion },
                             { "pipeName", BridgeConfig.PipeName },
-                            { "capabilities", new string[] { "ping", "version", "list_commands", "execute", "job_status" } }
+                            // Q2 (аудит v0.3.9): capabilities — признак уровня фич, а не каталог
+                            // команд (catalog = list_commands, source=registry). Добавлен флаг
+                            // группы project_tools, чтобы агент не считал project_* недоступными.
+                            { "capabilities", new string[] { "ping", "version", "list_commands", "execute", "job_status", "project_tools" } }
                         }
                     },
                     { "executionState", null }
@@ -581,6 +621,7 @@ namespace RoburMcpBridge
                 // C1 + О1: единственный источник — GetTasks("functions") в UI-потоке.
                 // Fallback на JSON-кэши удалён (смешивал команды road/rail/pipes без разбора).
                 List<KeyValuePair<string, string>> tasks = null;
+                bool uiBusy = false;
                 try
                 {
                     tasks = UiDispatcher.Invoke(new Func<List<KeyValuePair<string, string>>>(() => {
@@ -602,9 +643,32 @@ namespace RoburMcpBridge
                         return list;
                     }), BridgeConfig.CommandTimeoutMs, token);
                 }
+                catch (BridgeUnavailableException ex)
+                {
+                    // ТЗ v0.4.0 M9: занятый/недоступный UI — точный код UI_BUSY вместо
+                    // «пустого каталога», который выглядел как отсутствие команд.
+                    BridgeLog.Error("list_commands(runtime)", ex);
+                    uiBusy = true;
+                }
+                catch (TimeoutException ex)
+                {
+                    BridgeLog.Error("list_commands(runtime)", ex);
+                    uiBusy = true;
+                }
                 catch (Exception ex)
                 {
                     BridgeLog.Error("list_commands(runtime)", ex);
+                }
+
+                if (uiBusy)
+                {
+                    return BuildErrorResponse(
+                        "UI_BUSY",
+                        "UiBusy",
+                        "plugin registry is not reachable right now (UI thread busy or unavailable) — retry shortly",
+                        reqIdObj,
+                        diagnostic,
+                        null);
                 }
 
                 HashSet<string> allow = Allowlist.Load();
@@ -968,13 +1032,15 @@ namespace RoburMcpBridge
                     Interlocked.Exchange(ref _executeBusy, 0);
                 }
 
-                // B1: маппинг состояния; каждая ветка таймаута выставляет clientState явно
+                // B1: маппинг состояния; каждая ветка таймаута выставляет clientState явно.
+                // ТЗ v0.4.0 L1: CLIENT_DISCONNECTED проверяется ДО FAILED — иначе ветка
+                // default (клиент ушёл) репортилась как FAILED и была недостижима.
                 string execStateStr;
-                if (taskState == TaskExecutionState.COMPLETED) execStateStr = "COMPLETED";
+                if (clientState == ClientWaitState.CLIENT_DISCONNECTED) execStateStr = "CLIENT_DISCONNECTED";
+                else if (taskState == TaskExecutionState.COMPLETED) execStateStr = "COMPLETED";
                 else if (taskState == TaskExecutionState.FAILED) execStateStr = "FAILED";
                 else if (taskState == TaskExecutionState.QUEUED) execStateStr = "TIMED_OUT_NOT_STARTED";
                 else if (taskState == TaskExecutionState.RUNNING) execStateStr = "TIMED_OUT_RUNNING";
-                else if (clientState == ClientWaitState.CLIENT_DISCONNECTED) execStateStr = "CLIENT_DISCONNECTED";
                 else execStateStr = "INTERNAL_ERROR";
 
                 if (executionEx != null)
@@ -1007,7 +1073,7 @@ namespace RoburMcpBridge
                     errDict.Contains("code"))
                 {
                     string errCode = (errDict["code"] ?? "INTERNAL_ERROR").ToString();
-                    string errType = errCode == "PROJECT_NOT_FOUND" ? "ProjectNotFound" : "CommandError";
+                    string errType = ErrorTypeForCode(errCode);
                     string errMsg = errDict.Contains("message") && errDict["message"] != null
                         ? errDict["message"].ToString()
                         : "Command '" + uid + "' failed";
@@ -1015,7 +1081,34 @@ namespace RoburMcpBridge
                 }
 
                 // B2 + О3: конверт результата {value, valueType, serializationStatus}
-                Dictionary<string, object> resultEnvelope = BuildResultEnvelope(rawResult);
+                // ТЗ v0.4.0 H4.1: сбой санитайзера — RESULT_SERIALIZATION_FAILED с
+                // executionState COMPLETED (команда реально выполнилась), не INTERNAL_ERROR.
+                Dictionary<string, object> resultEnvelope;
+                try
+                {
+                    resultEnvelope = BuildResultEnvelope(rawResult);
+                }
+                catch (Exception ex)
+                {
+                    BridgeLog.Error("BuildResultEnvelope", ex);
+                    return BridgeJson.Serialize(new Dictionary<string, object>
+                    {
+                        { "protocolVersion", BridgeConfig.ProtocolVersion },
+                        { "requestId", reqIdObj },
+                        { "status", "error" },
+                        {
+                            "error", new Dictionary<string, object>
+                            {
+                                { "code", "RESULT_SERIALIZATION_FAILED" },
+                                { "type", "ResultSerializationFailed" },
+                                { "message", "Command '" + uid + "' completed, but its result could not be sanitized" },
+                                { "diagnostic", diagnostic }
+                            }
+                        },
+                        { "result", null },
+                        { "executionState", "COMPLETED" }
+                    });
+                }
 
                 // Б6: явный лимит длины JSON и отдельный код при сбое сериализации.
                 try
@@ -1093,7 +1186,7 @@ namespace RoburMcpBridge
                         errDict.Contains("code"))
                     {
                         job.ErrorCode = (errDict["code"] ?? "INTERNAL_ERROR").ToString();
-                        job.ErrorType = job.ErrorCode == "PROJECT_NOT_FOUND" ? "ProjectNotFound" : "CommandError";
+                        job.ErrorType = ErrorTypeForCode(job.ErrorCode);
                         job.ErrorMessage = errDict.Contains("message") && errDict["message"] != null
                             ? errDict["message"].ToString()
                             : "Command '" + uid + "' failed";
@@ -1109,7 +1202,24 @@ namespace RoburMcpBridge
                     }
                     else
                     {
-                        job.Envelope = BuildResultEnvelope(rawResult);
+                        // ТЗ v0.4.0 H4.1: сбой санитайзера в async — ERROR с
+                        // RESULT_SERIALIZATION_FAILED и COMPLETED-семантикой выполнения,
+                        // не INTERNAL_ERROR от общего классификатора.
+                        try
+                        {
+                            job.Envelope = BuildResultEnvelope(rawResult);
+                        }
+                        catch (Exception sanEx)
+                        {
+                            BridgeLog.Error("BuildResultEnvelope(async)", sanEx);
+                            job.ErrorCode = "RESULT_SERIALIZATION_FAILED";
+                            job.ErrorType = "ResultSerializationFailed";
+                            job.ErrorMessage = "Command '" + uid + "' completed, but its result could not be sanitized";
+                            job.ExecutionState = AsyncJobState.ExecFailed;
+                            job.CompletedUtc = DateTime.UtcNow;                      // ← ДО State (§3.0)
+                            Interlocked.Exchange(ref job.State, AsyncJobState.Error); // ← публикация
+                            return;
+                        }
                         job.ExecutionState = AsyncJobState.ExecCompleted;
                         job.CompletedUtc = DateTime.UtcNow;                          // ← ДО State (§3.0)
                         Interlocked.Exchange(ref job.State, AsyncJobState.Done);     // ← публикация
@@ -1230,9 +1340,19 @@ namespace RoburMcpBridge
             }
             if (executionEx is FileNotFoundException)
             {
-                code = "PROJECT_NOT_FOUND";
-                type = "ProjectNotFound";
-                message = TruncateText(exMsg, 2000);
+                // ТЗ v0.4.0 L5: PROJECT_NOT_FOUND — только для project_*-команд, где «файл
+                // не найден» осмыслен (проект/шаблон); для generic [cmd] это не проектный
+                // контекст → PLUGIN_EXECUTION_FAILED (как и прочие сбои Robur-обёртки).
+                if (uid != null && uid.StartsWith("bridge_project_", StringComparison.Ordinal))
+                {
+                    code = "PROJECT_NOT_FOUND";
+                    type = "ProjectNotFound";
+                    message = TruncateText(exMsg, 2000);
+                    return;
+                }
+                code = "PLUGIN_EXECUTION_FAILED";
+                type = "PluginExecutionFailed";
+                message = safeMessage;
                 return;
             }
             if (executionEx.GetType() == typeof(ArgumentException) && exMsg.Contains("not found"))
@@ -1324,7 +1444,20 @@ namespace RoburMcpBridge
                 return "[Truncated]";
             }
 
-            if (obj is string || obj is bool || obj is byte || obj is sbyte || obj is short || obj is ushort || obj is int || obj is uint || obj is long || obj is ulong)
+            // ТЗ v0.4.0 H4.2: предел длины строки — гигантская строка терялась при
+            // сериализации (лимит кадра) и приводила к INTERNAL_ERROR; усекаем с маркером.
+            if (obj is string)
+            {
+                string s = (string)obj;
+                if (s.Length > BridgeConfig.MaxStringLength)
+                {
+                    state.Truncated = true;
+                    return s.Substring(0, BridgeConfig.MaxStringLength) + "[Truncated]";
+                }
+                return s;
+            }
+
+            if (obj is bool || obj is byte || obj is sbyte || obj is short || obj is ushort || obj is int || obj is uint || obj is long || obj is ulong)
             {
                 return obj;
             }
@@ -1379,6 +1512,8 @@ namespace RoburMcpBridge
                 {
                     return Convert.ToBase64String(bytes);
                 }
+                // ТЗ v0.4.0 H4.3: усечение байтового массива — тоже Truncated (N2).
+                state.Truncated = true;
                 return "[ByteArray " + bytes.Length + " bytes]";
             }
 
@@ -1435,7 +1570,14 @@ namespace RoburMcpBridge
                     int count = 0;
                     foreach (DictionaryEntry entry in idict)
                     {
-                        if (count++ > BridgeConfig.MaxSerializeItems) break;
+                        // ТЗ v0.4.0 H4.4/N17: было `count++ > Max` — пропускало Max+1 элементов
+                        // (off-by-one); плюс усечение словаря не выставляло Truncated (N2).
+                        if (count >= BridgeConfig.MaxSerializeItems)
+                        {
+                            state.Truncated = true;
+                            break;
+                        }
+                        count++;
                         string keyStr = entry.Key != null ? entry.Key.ToString() : "null";
                         dict[keyStr] = SanitizeObjectRecursive(entry.Value, depth + 1, state);
                     }

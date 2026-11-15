@@ -52,9 +52,11 @@ def main() -> int:
 
         listed = server.request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = {tool["name"] for tool in (listed.get("result") or {}).get("tools", [])}
-        check("tools/list: 6 инструментов (v0.3.6: +robur_job_status)",
+        check("tools/list: 12 инструментов (v0.3.9: +project_* tools)",
               names == {"robur_bridge_status", "robur_list_commands", "robur_execute",
-                        "robur_open_project", "robur_create_project", "robur_job_status"})
+                        "robur_open_project", "robur_create_project", "robur_job_status",
+                        "robur_get_active_project", "robur_list_models", "robur_activate_item",
+                        "robur_save_project", "robur_create_model", "robur_create_folder"})
 
         def call(call_id: int, name: str, arguments: dict) -> dict:
             response = server.request({

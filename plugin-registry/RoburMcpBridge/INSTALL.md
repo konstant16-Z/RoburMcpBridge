@@ -1,4 +1,4 @@
-# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.3.8)
+# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.0)
 
 ## Состав
 
@@ -37,9 +37,18 @@ Copy-Item obj\v038\RoburMcpBridge.dll, obj\v038\RoburMcpBridge.plugin -Destinati
    `bridge_project_save`, `bridge_project_create_model`, `bridge_project_create_folder`.
    `project_delete_item` (удаление элементов проекта) **не портирован** — destructive,
    в allowlist v0.3.9 не входит (ТЗ v0.3.9 §6).
+   *Scope allowlist (v0.4.0 L8): ограничивает только pipe-клиента моста; выполнение
+   `[cmd]`-команд внутри Robur (меню, hotkeys, другие плагины) allowlist не ограничивает.*
 3. MCP-сервер: `python -m robur_mcp.server` (зависимости: `mcp>=2,<3`, `pywin32`, `psutil`).
    Выбор экземпляра Robur: `--pid <pid>` | `--pipe <имя>` | переменная `ROBUR_MCP_PIPE`;
    при нескольких живых Robur без выбора — `BridgeAmbiguous`.
+   *Trust-check (v0.4.0 M3): `bridge_project_open` и `bridge_project_create` принимают
+   только расположения внутри доверенных хранилищ Robur (`FileManager.HasDrive`);
+   из `%TEMP%`/Downloads → `PROJECT_NOT_TRUSTED`.*
+4. Манифест `RoburMcpBridge.plugin` содержит `menubars` только для корня `rbproj` —
+   пункты меню «MCP» видны в проектах типа rbproj (v0.4.0 L9). Для остальных вариантов
+   (road/rail/pipes/culverts) мост работает без меню: команды доступны через pipe/MCP,
+   `bridge_start` стартует по broadcast `assembly_loaded`.
 
 ## Проверка после установки
 

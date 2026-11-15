@@ -56,6 +56,13 @@ async def test_tools_are_listed():
         "robur_open_project",
         "robur_create_project",
         "robur_job_status",
+        # v0.3.9 (ТЗ_039 §4): project_* tools
+        "robur_get_active_project",
+        "robur_list_models",
+        "robur_activate_item",
+        "robur_save_project",
+        "robur_create_model",
+        "robur_create_folder",
     }
 
 
@@ -95,6 +102,70 @@ async def test_create_project_async_flag_passes_through():
     assert not result.is_error
     assert bridge.calls == [("execute", "bridge_project_create", ["road1", None, "rbproj", None])]
     assert bridge.kwargs[-1]["async_"] is True
+
+
+@pytest.mark.anyio
+async def test_project_tools_pass_uid_and_args():
+    # ТЗ_039 §4: шесть project_* tools — uid и позиционные args совпадают с контрактом §2
+    bridge = FakeBridge(ok({"status": "ok"}))
+    async with Client(build_server(bridge)) as client:
+        await client.call_tool("robur_get_active_project", {})
+        await client.call_tool("robur_list_models", {})
+        await client.call_tool("robur_list_models", {"model_type": " dtm "})
+        await client.call_tool("robur_activate_item", {"pathid_or_name": ":Модели:ЦММ1"})
+        await client.call_tool("robur_save_project", {})
+        await client.call_tool("robur_create_model", {"model_type": "dtm"})
+        await client.call_tool(
+            "robur_create_model",
+            {"model_type": " dtm ", "folder_pathid": ":Модели", "preferred_name": " ЦММ1 "},
+        )
+        await client.call_tool("robur_create_folder", {"name": " Папка "})
+    assert bridge.calls == [
+        ("execute", "bridge_project_get_active", []),
+        ("execute", "bridge_project_list_models", [None]),
+        ("execute", "bridge_project_list_models", ["dtm"]),
+        ("execute", "bridge_project_activate_item", [":Модели:ЦММ1"]),
+        ("execute", "bridge_project_save", []),
+        ("execute", "bridge_project_create_model", [None, "dtm", None]),
+        ("execute", "bridge_project_create_model", [":Модели", "dtm", "ЦММ1"]),
+        ("execute", "bridge_project_create_folder", [None, "Папка"]),
+    ]
+
+
+@pytest.mark.anyio
+async def test_project_tools_validate_required_strings():
+    # ТЗ_039 §4: пустые обязательные строки project_* tools отклоняются до вызова моста
+    bridge = FakeBridge(ok({}))
+    async with Client(build_server(bridge)) as client:
+        activate = await client.call_tool("robur_activate_item", {"pathid_or_name": "   "})
+        create_model = await client.call_tool("robur_create_model", {"model_type": "   "})
+        create_folder = await client.call_tool("robur_create_folder", {"name": ""})
+    assert activate.is_error and create_model.is_error and create_folder.is_error
+    assert bridge.calls == []
+
+
+@pytest.mark.anyio
+async def test_ui_busy_is_tool_error_without_retry_advice():
+    # ТЗ v0.4.0 M9/L10: UI_BUSY → ToolError, без «safe to retry» (код вне SAFE_RETRY_CODES)
+    bridge = FakeBridge(raising(BridgeRejected("UI_BUSY", "ui thread busy")))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_list_commands", {})
+    assert result.is_error and "UI_BUSY" in text_of(result)
+    assert "safe to retry" not in text_of(result).lower()
+
+
+@pytest.mark.anyio
+async def test_project_open_create_failed_are_tool_errors():
+    # ТЗ v0.4.0 M4: PROJECT_OPEN_FAILED / PROJECT_CREATE_FAILED → ToolError с кодом
+    bridge = FakeBridge(raising(BridgeRejected("PROJECT_OPEN_FAILED", "openfile returned null")))
+    async with Client(build_server(bridge)) as client:
+        opened = await client.call_tool("robur_open_project", {"path": "C:\\x\\a.rbproj"})
+    assert opened.is_error and "PROJECT_OPEN_FAILED" in text_of(opened)
+
+    bridge2 = FakeBridge(raising(BridgeRejected("PROJECT_CREATE_FAILED", "CreateProject returned null")))
+    async with Client(build_server(bridge2)) as client:
+        created = await client.call_tool("robur_create_project", {"name": "road1"})
+    assert created.is_error and "PROJECT_CREATE_FAILED" in text_of(created)
 
 
 @pytest.mark.anyio

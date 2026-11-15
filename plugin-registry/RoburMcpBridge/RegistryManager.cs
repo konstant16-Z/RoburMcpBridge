@@ -28,7 +28,12 @@ namespace RoburMcpBridge
             return Path.Combine(GetRegistryDir(), Process.GetCurrentProcess().Id + ".json");
         }
 
-        public static void PublishEntry()
+        /// <summary>
+        /// ТЗ v0.4.0 H3: возвращает true только при фактической записи реестра.
+        /// Ошибка не глотается без следа: пишется в bridge.log, вызывающий (ServerLoopAsync)
+        /// повторяет публикацию до успеха — иначе мост работает, но клиент его не видит.
+        /// </summary>
+        public static bool PublishEntry()
         {
             try
             {
@@ -73,10 +78,12 @@ namespace RoburMcpBridge
 
                 BridgeLog.Info("registry published: " + path + " pipe=" + BridgeConfig.PipeName);
                 CleanupDeadEntries();
+                return true;
             }
             catch (Exception ex)
             {
                 BridgeLog.Error("PublishEntry", ex);
+                return false;
             }
         }
 

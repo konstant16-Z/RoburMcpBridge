@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>8.0</LangVersion>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>ProjectToolsTests</RootNamespace>
+    <AssemblyName>ProjectToolsTests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- ТЗ v0.4.0 §7: unit-тесты bridge-логики без Robur. Robur-сборки копируются в bin
+         теста (изолированный каталог, не Robur-хост — правило Private=False на плагины
+         здесь не применяется). -->
+    <Reference Include="RoburMcpBridge">
+      <HintPath>..\..\..\..\..\..\Development\Out\Bin\RoburMcpBridge.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Topomatic.ApplicationPlatform">
+      <HintPath>..\..\..\..\..\..\Development\Out\Bin\Topomatic.ApplicationPlatform.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Topomatic.FoundationClasses">
+      <HintPath>..\..\..\..\..\..\Development\Out\Bin\Topomatic.FoundationClasses.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+  </ItemGroup>
+
+</Project>

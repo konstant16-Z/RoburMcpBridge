@@ -10,6 +10,10 @@
 Обнаружение: реестр `%LOCALAPPDATA%\Topomatic\RoburMcpBridge\instances\<pid>.json`
 (публикуется ПОСЛЕ создания пайпа; `processStartTimeUtc` защищает от переиспользования PID).
 
+> Все нижеописанные инструменты используют `Plugins.Execute(uid, args)`,
+> а не UI-команды. Ограничения редакции Robur (например, блокировка
+> штатного UI-экспорта в edu) на MCP-инструменты не распространяются.
+
 ## Запрос (JSON, все поля обязательны — Б8)
 
 ```json
@@ -46,7 +50,9 @@
 }
 ```
 
-`requestId: null` допустим **только** в ошибках разбора кадра: `INVALID_JSON`, `FRAME_TOO_LARGE`.
+`requestId: null` допустим в ошибках разбора кадра (`INVALID_JSON`, `FRAME_TOO_LARGE`) и в
+`BAD_REQUEST`, вызванном отсутствием/пустотой самого `requestId` (v0.4.0 L6: эхо невозможно —
+эхировать нечего).
 
 ### result для execute — конверт (О3)
 
@@ -57,6 +63,14 @@
 * `truncated` — сработал глобальный бюджет элементов (5000), глубина (8) или лимит кадра; место подрезки помечено в `value` (`[Truncated]`, `[Cyclic Reference]`, …).
 * `unsupported` — неизвестный тип: в `value` лежит `{valueType, serializationStatus: "unsupported"}`; `ToString()` и рефлексия по свойствам CAD-объектов не вызываются.
 * `ping`/`version`/`list_commands` возвращают обычные словари (см. ниже), не конверт.
+
+### capabilities (ping) — признаки уровня фич, не каталог команд
+
+`ping.result.capabilities` (v0.3.9): `ping`, `version`, `list_commands`, `execute`, `job_status`,
+`project_tools`. Это **признаки уровня фич**, а не перечень команд: каталог команд —
+`list_commands` (`source=registry`, с `allowed` по allowlist). Флаг `project_tools` означает,
+что группа `bridge_project_*` доступна; состав и доступность конкретных UID — только через
+`list_commands` (аудит v0.3.9 Q2: агент не должен считать project_* недоступными).
 
 ### list_commands (О1) — источник только runtime
 
@@ -205,7 +219,17 @@
 | `INVALID_ARGS` / `TOO_MANY_ARGS` | `args` не массив / вложенные значения / > 64 элементов; `timeoutMs` вне 1000…300000 |
 | `NOT_ALLOWED` | UID нет в allowlist (О2) |
 | `COMMAND_NOT_FOUND` | верхнеуровневый `ArgumentException` с "not found" от PluginManager (Б4: только точный тип, без наследников) |
-| `PROJECT_NOT_FOUND` | **Только bridge-команды** `bridge_project_open`/`bridge_project_create`: через `FileNotFoundException` в sync-классификаторе либо через структурированную ошибку `{status:"error", code:"PROJECT_NOT_FOUND"}` в async. Для generic `[cmd]` отсутствие файла НЕ классифицируется как `PROJECT_NOT_FOUND`: если Robur вернул обёртку `Plugin executing exception:`, результат — `PLUGIN_EXECUTION_FAILED` (v0.3.7, scope уточнён) |
+| `PROJECT_NOT_FOUND` | **Только bridge-команды** `bridge_project_*` (v0.4.0 L5: scope по префиксу UID — для generic `[cmd]` `FileNotFoundException` → `PLUGIN_EXECUTION_FAILED`): через `FileNotFoundException` в sync-классификаторе либо через структурированную ошибку `{status:"error", code:"PROJECT_NOT_FOUND"}` в async |
+| `PROJECT_NOT_OPENED` | **project_* tools (v0.3.9)**: команда требует открытый модельный проект, а `ActiveProject` отсутствует/не `ModelProject` (Robur на стартовой странице). Сначала `bridge_project_open`/`bridge_project_create` |
+| `PROJECT_OPEN_FAILED` | **`bridge_project_open` (v0.4.0 M4)**: `openfile` вернул null |
+| `PROJECT_CREATE_FAILED` | **`bridge_project_create` (v0.4.0 M4)**: `CreateProject` вернул null |
+| `PROJECT_NOT_TRUSTED` | **open/create (v0.3.5/v0.4.0 M3)**: папка/файл вне доверенных хранилищ (`FileManager.HasDrive`); применён и к `bridge_project_open` |
+| `ITEM_NOT_FOUND` | **project_* tools (v0.3.9)**: `activate_item`/`create_model`/`create_folder` — аргумент не разрешился ни в pathid, ни в имя узла |
+| `ITEM_AMBIGUOUS` | **project_* tools (v0.3.9/v0.4.0 H1)**: аргумент-имя совпал у нескольких узлов дерева — использовать pathid из `bridge_project_list_models` (ветка достижима: поиск возвращает null при >1 совпадений) |
+| `ACTIVATE_FAILED` | **`bridge_project_activate_item` (v0.4.0 M5)**: `activate` вернул false, а fallback `open` не подтвердил активацию |
+| `SAVE_FAILED` | **`bridge_project_save` (v0.3.9)**: `ModelProject.Save()` бросил (в т.ч. `NotImplementedException` для Temporary-проектов) или вернул false (v0.4.0 L2) |
+| `MODEL_CREATE_FAILED` | **project_* tools (v0.3.9)**: `mkitem` вернул null — молчаливый отказ лицензии или незарегистрированный редактор модели (см. ApiNotes/pitfalls.md §4) |
+| `UI_BUSY` | **`list_commands` (v0.4.0 M9)**: UI-поток занят/недоступен при запросе реестра — точный код вместо «пустого каталога»; повторить через короткий интервал |
 | `COMMAND_LOCKED_OR_REJECTED` | `MessageException` (по цепочке базовых типов), текст обрезается до 2000 символов |
 | `COMMAND_CANCELLED` | `OperationCanceledException` |
 | `PLUGIN_EXECUTION_FAILED` | `Exception0` Robur (текст не отдаётся — в нём stack trace и аргументы) |
@@ -230,13 +254,28 @@
   проверять факт создания по файлу проекта или `robur_bridge_status`.
 * `bridge_project_open` — повторный вызов с тем же путём безопасен (открывает тот же проект),
   но во время выполняющегося create тоже вернёт `BRIDGE_BUSY`.
+* **project_* tools (v0.3.9)**:
+  * `bridge_project_get_active`, `bridge_project_list_models` — чтение, безопасно повторять всегда.
+  * `bridge_project_save` — после успешного ответа повтор безопасен (сохранение уже
+    выполнено); после неизвестного исхода не повторять вслепую — проверить `modified`
+    через `bridge_project_get_active`.
+  * `bridge_project_activate_item` — не идемпотентен (меняет активный контекст);
+    повтор после неизвестного исхода — сначала `bridge_project_get_active`.
+  * `bridge_project_create_model` — **не идемпотентен**: повтор после неизвестного
+    исхода может создать дубль узла (mkitem не проверяет существование).
+  * `bridge_project_create_folder` — идемпотентен по (parent, name): существующая папка
+    возвращается с `existing:true`, дубль не создаётся. Коды ошибок (v0.4.0 L7, расширенная
+    таблица): `PROJECT_NOT_OPENED`, `INVALID_ARGS` (имя занято не-папкой, parent не папка),
+    `ITEM_NOT_FOUND`/`ITEM_AMBIGUOUS` (parent не разрешился), `MODEL_CREATE_FAILED` (mkitem
+    вернул null).
 * Параллельные `execute` невозможны: гейт занятости отдаёт второму запросу `BRIDGE_BUSY`
   (код входит в `SAFE_RETRY_CODES` клиента — повтор безопасен).
 
 ## Безопасность
 
 * ACL пайпа: Allow текущему SID; Deny `NetworkSid` (S-1-5-2). Deny `WorldSid` НЕ ставится — он блокирует владельца (Б7).
-* Allowlist: `%LOCALAPPDATA%\Topomatic\RoburMcpBridge\allowlist.txt` — один UID на строку, `#` — комментарий, перечитывается на каждый вызов. Нет файла → запрет всего (О2).
+* Allowlist: `%LOCALAPPDATA%\Topomatic\RoburMcpBridge\allowlist.txt` — один UID на строку, `#` — комментарий, перечитывается на каждый вызов. Нет файла → запрет всего (О2). **Scope allowlist (v0.4.0 L8): ограничивает только pipe-клиента моста** — выполнение `[cmd]`-команд внутри самого Robur (меню, hotkeys, broadcasts, другие плагины через `Plugins.Execute`) allowlist не ограничивает.
+* **Монополизация sync-execute (v0.4.0 M10):** синхронный `execute` занимает гейт моста до завершения команды или таймаута — параллельные `ping`/`job_status`/`list_commands` в это время не обслуживаются (K2, request-per-connection, клиенты стоят в очереди на пайпе). `TIMED_OUT_RUNNING` **не гарантирует отмены** команды — она может продолжать выполняться в UI-потоке; для неидемпотентных команд (`bridge_project_create`, `bridge_project_create_model`) это означает: не повторять и не считать `TIMED_OUT_RUNNING` отменой.
 * Пайп и registry — только текущий пользователь; имя пайпа с PID изолирует несколько экземпляров Robur.
 * Журнал: `%LOCALAPPDATA%\Topomatic\RoburMcpBridge\bridge.log` (без args и результатов); трассировка загрузки — `ROBUR_MCP_TRACE=1` → `%TEMP%\roburmcp-bootstrap.log`.
 

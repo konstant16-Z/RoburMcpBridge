@@ -15,6 +15,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- ТЗ v0.4.0 §7: C# unit-тесты (tests/csharp/projecttools) тестируют internal ProjectArgs
+         и private-члены BridgeServer через friend-сборку. Только для тестового exe. -->
+    <InternalsVisibleTo Include="ProjectToolsTests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="Topomatic.ApplicationPlatform">
       <HintPath>..\..\..\Development\Out\Bin\Topomatic.ApplicationPlatform.dll</HintPath>
       <Private>False</Private>

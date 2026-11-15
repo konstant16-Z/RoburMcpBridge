@@ -1,11 +1,14 @@
-// RoburMcpBridge — ProjectArgs (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+// RoburMcpBridge — ProjectArgs (v0.4.0; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
+// ModelProject.GetModelIds(), ТЗ v0.4.0: GetChilds контейнеров наполняется лениво из SoftReferences
+// и у свежесозданных/незагруженных папок пуст — наблюдение приёмки v0.3.9 и отчёт 31)
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using Topomatic.ApplicationPlatform;
-
-
+using Topomatic.ApplicationPlatform.Core;
+using Topomatic.ApplicationPlatform.Plugins;
+using Topomatic.FoundationClasses;
 
 namespace RoburMcpBridge
 {
@@ -35,6 +38,37 @@ namespace RoburMcpBridge
             return Convert.ToString(args[index], CultureInfo.InvariantCulture);
         }
 
+        /// <summary>
+        /// Контейнмент файла внутри каталога (OrdinalIgnoreCase, с разделителем-хвостом —
+        /// «C:\Dir\evil» не совпадает с «C:\Dir-evil\»). ТЗ v0.4.0 H2.
+        /// </summary>
+        public static bool IsInsideDir(string fullPath, string dirPath)
+        {
+            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(dirPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                string full = Path.GetFullPath(fullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string dir = Path.GetFullPath(dirPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.IsNullOrEmpty(dir)) return false;
+                return full.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Разрешение шаблона проекта (ТЗ v0.4.0 H2): голое имя ищется ТОЛЬКО в
+        /// InstalledTemplatePath; путь с разделителями/корнем/«..» канонизируется
+        /// (Path.GetFullPath) и обязан лежать внутри InstalledTemplatePath. Нарушение →
+        /// null (вызывающий возвращает INVALID_ARGS), а не произвольный путь с диска.
+        /// Пустой template — прежний дефолт (Road.zip / первый zip каталога).
+        /// </summary>
         public static string ResolveTemplate(string template, string installedTemplatePath)
         {
             string folder = ToFilePath(installedTemplatePath);
@@ -60,27 +94,52 @@ namespace RoburMcpBridge
                 return preferred;
             }
 
-            if (File.Exists(template))
-            {
-                return Path.GetFullPath(template);
-            }
+            bool hasPath = template.IndexOf('\\') >= 0 || template.IndexOf('/') >= 0 ||
+                Path.IsPathRooted(template) ||
+                template.IndexOf("..", StringComparison.Ordinal) >= 0;
 
-            if (!string.IsNullOrEmpty(folder))
+            if (!hasPath)
             {
-                string combined = Path.Combine(folder, template);
-                if (File.Exists(combined))
+                string inFolder = Path.Combine(folder ?? string.Empty, template);
+                if (File.Exists(inFolder))
                 {
-                    return combined;
+                    return Path.GetFullPath(inFolder);
                 }
 
-                combined = Path.Combine(folder, template + ".zip");
-                if (File.Exists(combined))
+                string withExt = Path.Combine(folder ?? string.Empty, template + ".zip");
+                if (File.Exists(withExt))
                 {
-                    return combined;
+                    return Path.GetFullPath(withExt);
                 }
+
+                // Голое имя не найдено в доверенном каталоге — наружу не ищем (H2).
+                return null;
             }
 
-            return template;
+            string canonical;
+            try
+            {
+                canonical = Path.GetFullPath(template);
+            }
+            catch
+            {
+                return null;
+            }
+
+            if (File.Exists(canonical) && IsInsideDir(canonical, folder))
+            {
+                return canonical;
+            }
+
+            string withZip = canonical.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                ? canonical
+                : canonical + ".zip";
+            if (File.Exists(withZip) && IsInsideDir(withZip, folder))
+            {
+                return withZip;
+            }
+
+            return null;
         }
 
         public static string ToFilePath(string value)
@@ -128,6 +187,512 @@ namespace RoburMcpBridge
             }
 
             return result;
+        }
+
+        // ---- v0.3.9/v0.4.0: работа с деревом открытого проекта ----
+        // Перечисление — ModelProject.GetModelIds() (реестр моделей проекта), а не обход
+        // GetChilds: контейнеры ProjectModel наполняются лениво из SoftReferences, у
+        // свежесозданных/незагруженных папок GetChilds пуст (отчёт 31; наблюдение приёмки
+        // v0.3.9 параллельной реализации, prior art — ProjectToolsBridge.cs 8858e3b).
+
+        /// <summary>
+        /// Активный проект как ModelProject: null, если проекта нет или он не модельный
+        /// (дерево IProjectModel — то, с чем работают project_* tools).
+        /// </summary>
+        public static ModelProject GetActiveModelProject()
+        {
+            try
+            {
+                return ApplicationHost.Current != null
+                    ? ApplicationHost.Current.ActiveProject as ModelProject
+                    : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Все модели проекта из реестра GetModelIds(), кроме корневой. Порядок — как
+        /// отдаёт реестр (устойчивый между вызовами в рамках сеанса).
+        /// </summary>
+        public static List<IProjectModel> GetRegistryModels(ModelProject project)
+        {
+            List<IProjectModel> models = new List<IProjectModel>();
+            if (project == null)
+            {
+                return models;
+            }
+
+            try
+            {
+                foreach (KeyValuePair<string, IProjectModel> kv in project.GetModelIds())
+                {
+                    IProjectModel node = kv.Value;
+                    if (node == null || node.Uri == null)
+                    {
+                        continue;
+                    }
+
+                    if (project.Model != null && ReferenceEquals(node, project.Model))
+                    {
+                        continue;
+                    }
+
+                    models.Add(node);
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("GetRegistryModels: GetModelIds failed: " + ex.Message);
+            }
+
+            return models;
+        }
+
+        /// <summary>
+        /// База для дочерних узлов parent (строка URI без хвостового «/»): у корневой
+        /// модели Uri — ФАЙЛ проекта (rbprojx), дети лежат в её DirectoryUri; у узлов-папок
+        /// Uri — каталог, дети лежат в нём. Принадлежность проверяется префиксом
+        /// baseDirAbs + "/" (см. BelongsToDir) — DirectoryUri у ленивых узлов ненадёжен.
+        /// </summary>
+        public static string GetChildBaseDir(ModelProject project, IProjectModel parent)
+        {
+            URI baseUri;
+            if (parent != null && (project == null || project.Model == null || !ReferenceEquals(parent, project.Model)))
+            {
+                baseUri = parent.Uri;
+            }
+            else
+            {
+                baseUri = project != null && project.Model != null && project.Model.Uri != null
+                    ? project.Model.Uri.DirectoryUri
+                    : null;
+            }
+
+            return baseUri == null ? null : baseUri.AsAbsoluteUri.TrimEnd('/');
+        }
+
+        /// <summary>
+        /// Принадлежность узла каталогу: uri начинается с baseDirAbs + "/" (OrdinalIgnoreCase;
+        /// «…/MCP-005121-b/…» не проходит префикс «…/MCP-005121/»).
+        /// </summary>
+        private static bool BelongsToDir(IProjectModel node, string baseDirAbs)
+        {
+            if (node == null || node.Uri == null || string.IsNullOrEmpty(baseDirAbs))
+            {
+                return false;
+            }
+
+            try
+            {
+                string uri = node.Uri.AsAbsoluteUri;
+                return !string.IsNullOrEmpty(uri) &&
+                    uri.StartsWith(baseDirAbs + "/", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// pathid узла из реестра: ":"-цепочка относительных URI (":" + rel с "/"→":"),
+        /// совместима с PluginCoreOps.FindModelPathId/FindModel. null, если относительный
+        /// путь построить не удалось (узел вне каталога проекта).
+        /// </summary>
+        public static string RegistryPathId(IProjectModel node, URI projectDir)
+        {
+            if (node == null || node.Uri == null || projectDir == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                string rel = node.Uri.GetRelativeUri(projectDir).AsAbsoluteUri;
+                if (string.IsNullOrEmpty(rel))
+                {
+                    return null;
+                }
+                return ":" + rel.Replace('/', ':');
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// pathid узла для mkitem: PluginCoreOps.FindModelPathId с fallback на RegistryPathId
+        /// (FindModelPathId идёт обходом GetChilds и у ленивых контейнеров возвращает null).
+        /// </summary>
+        public static string ResolvePathId(ModelProject project, IProjectModel node)
+        {
+            try
+            {
+                string pathid = PluginCoreOps.FindModelPathId(node);
+                if (!string.IsNullOrEmpty(pathid))
+                {
+                    return pathid;
+                }
+            }
+            catch
+            {
+            }
+
+            URI projectDir = project != null && project.Model != null && project.Model.Uri != null
+                ? project.Model.Uri.DirectoryUri
+                : null;
+            return RegistryPathId(node, projectDir);
+        }
+
+        /// <summary>
+        /// Описание узла дерева для ответа: только примитивы (иначе санитайзер моста
+        /// отдаст serializationStatus:"unsupported"). Имя — "getname", при недоступности —
+        /// LastPathComponent. Каждый шаг в try/catch: NRE у GetChilds, обёртки Robur.
+        /// registryModels/projectDir — контекст реестра (childCount/pathid считаются по
+        /// реестру, а не по ленивому GetChilds).
+        /// </summary>
+        public static Dictionary<string, object> DescribeModel(
+            IProjectModel node, ModelProject project, List<IProjectModel> registryModels, URI projectDir)
+        {
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            if (node == null)
+            {
+                return result;
+            }
+
+            try
+            {
+                result["modelType"] = node.ModelType;
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("DescribeModel: ModelType failed: " + ex.Message);
+            }
+
+            string fileName = null;
+            try
+            {
+                if (node.Uri != null)
+                {
+                    result["uri"] = node.Uri.AsAbsoluteUri;
+                    URI parentUri = node.Uri.DirectoryUri;
+                    if (parentUri != null)
+                    {
+                        result["parentUri"] = parentUri.AsAbsoluteUri;
+                    }
+
+                    fileName = node.Uri.LastPathComponent;
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("DescribeModel: Uri failed: " + ex.Message);
+            }
+
+            try
+            {
+                string pathid = null;
+                try
+                {
+                    pathid = PluginCoreOps.FindModelPathId(node);
+                }
+                catch
+                {
+                }
+
+                if (string.IsNullOrEmpty(pathid))
+                {
+                    pathid = RegistryPathId(node, projectDir);   // lazy-GetChilds fallback
+                }
+
+                if (pathid != null)
+                {
+                    result["pathid"] = pathid;
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("DescribeModel: pathid failed: " + ex.Message);
+            }
+
+            try
+            {
+                object nameObj = ApplicationHost.Current != null && ApplicationHost.Current.Plugins != null
+                    ? ApplicationHost.Current.Plugins.Execute("getname", new object[] { node })
+                    : null;
+                string humanName = nameObj as string;
+                result["name"] = string.IsNullOrEmpty(humanName) ? (fileName ?? string.Empty) : humanName;
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("DescribeModel: getname failed: " + ex.Message);
+                result["name"] = fileName ?? string.Empty;
+            }
+
+            // childCount — по реестру (дети с базой-каталогом этого узла); корень —
+            // дети в каталоге проекта.
+            try
+            {
+                string baseDirAbs = GetChildBaseDir(project, node);
+                int count = 0;
+                if (registryModels != null && !string.IsNullOrEmpty(baseDirAbs))
+                {
+                    foreach (IProjectModel m in registryModels)
+                    {
+                        if (BelongsToDir(m, baseDirAbs))
+                        {
+                            count++;
+                        }
+                    }
+                }
+
+                result["childCount"] = count;
+            }
+            catch
+            {
+                result["childCount"] = 0;
+            }
+
+            if (project != null)
+            {
+                try
+                {
+                    result["opened"] = project.IsModelOpened(node);
+                }
+                catch
+                {
+                    result["opened"] = false;
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Поиск по имени среди моделей реестра — чистый seam для unit-тестов (ТЗ v0.4.0 H1).
+        /// Имя сверяется с LastPathComponent и "getname" (OrdinalIgnoreCase).
+        /// Возвращает null при 0 и при &gt;1 совпадениях (H1: неоднозначность должна
+        /// доходить до вызывающего как ITEM_AMBIGUOUS); nameMatches — число совпадений.
+        /// </summary>
+        public static IProjectModel FindByName(IEnumerable<IProjectModel> models, string arg, out int nameMatches)
+        {
+            int matches = 0;
+            IProjectModel match = null;
+            if (models != null)
+            {
+                foreach (IProjectModel node in models)
+                {
+                    if (node == null)
+                    {
+                        continue;
+                    }
+
+                    bool matched = false;
+                    try
+                    {
+                        string fileName = node.Uri != null ? node.Uri.LastPathComponent : null;
+                        matched = string.Equals(fileName, arg, StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch
+                    {
+                    }
+
+                    if (!matched)
+                    {
+                        try
+                        {
+                            object nameObj = ApplicationHost.Current != null && ApplicationHost.Current.Plugins != null
+                                ? ApplicationHost.Current.Plugins.Execute("getname", new object[] { node })
+                                : null;
+                            matched = string.Equals(nameObj as string, arg, StringComparison.OrdinalIgnoreCase);
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    if (matched)
+                    {
+                        matches++;
+                        if (match == null)
+                        {
+                            match = node;
+                        }
+                        // H1 (ТЗ v0.4.0): узел запоминается, но возврат — только при matches == 1;
+                        // при matches > 1 возвращаем null, иначе ITEM_AMBIGUOUS у вызывающего
+                        // недостижим (первый узел затирал сигнал неоднозначности).
+                    }
+                }
+            }
+
+            nameMatches = matches;
+            return matches == 1 ? match : null;
+        }
+
+        /// <summary>
+        /// Разрешение узла по pathid или точному имени.
+        /// Аргумент с ":" трактуется как pathid: сначала PluginCoreOps.FindModel(project,
+        /// pathid), при неудаче (lazy-GetChilds) — реестр по RegistryPathId. Без ":" —
+        /// имя: точное совпадение по моделям реестра (FindByName). nameMatches — число
+        /// совпадений по имени (&gt;1 → у вызывающего ITEM_AMBIGUOUS, результат null — H1).
+        /// </summary>
+        public static IProjectModel FindModelByPathidOrName(ModelProject project, string arg, out int nameMatches)
+        {
+            if (project == null || string.IsNullOrWhiteSpace(arg))
+            {
+                nameMatches = 0;
+                return null;
+            }
+
+            if (arg.IndexOf(':') >= 0)
+            {
+                IProjectModel byPathid = PluginCoreOps.FindModel(project, arg);
+                if (byPathid != null)
+                {
+                    nameMatches = 0;
+                    return byPathid;
+                }
+
+                // Lazy-GetChilds: FindModel не прошёл по контейнерам — ищем в реестре
+                // по RegistryPathId.
+                URI projectDir = project.Model != null && project.Model.Uri != null
+                    ? project.Model.Uri.DirectoryUri
+                    : null;
+                if (projectDir != null)
+                {
+                    foreach (IProjectModel node in GetRegistryModels(project))
+                    {
+                        string pid = RegistryPathId(node, projectDir);
+                        if (pid != null && string.Equals(pid, arg, StringComparison.OrdinalIgnoreCase))
+                        {
+                            nameMatches = 0;
+                            return node;
+                        }
+                    }
+                }
+
+                nameMatches = 0;
+                return null;
+            }
+
+            return FindByName(GetRegistryModels(project), arg, out nameMatches);
+        }
+
+        /// <summary>
+        /// Ребёнок parent по точному имени файла узла (по реестру моделей; baseDirAbs —
+        /// GetChildBaseDir(parent)). expectedModelType (ТЗ v0.4.0 M1): если задан,
+        /// совпадение по имени засчитывается только при равном ModelType — create_folder
+        /// не вернёт не-папку как existing.
+        /// </summary>
+        public static IProjectModel FindChildByName(
+            IEnumerable<IProjectModel> models, string baseDirAbs, string name, string expectedModelType)
+        {
+            if (models == null || string.IsNullOrEmpty(baseDirAbs) || string.IsNullOrEmpty(name))
+            {
+                return null;
+            }
+
+            foreach (IProjectModel child in models)
+            {
+                if (!BelongsToDir(child, baseDirAbs))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (!string.Equals(child.Uri.LastPathComponent, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (expectedModelType != null)
+                    {
+                        string childType = child.ModelType;
+                        if (!string.Equals(childType, expectedModelType, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+
+                    return child;
+                }
+                catch
+                {
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Снимок URI детей parent (по реестру, baseDirAbs = GetChildBaseDir) — база для
+        /// diff-очистки сирот (ТЗ v0.4.0 M7/M8): закрывает окно «хост создал узел и бросил»
+        /// без опоры на декомпиляцию. GetChilds не используется — ленив у контейнеров.
+        /// </summary>
+        public static List<string> SnapshotChildUris(IEnumerable<IProjectModel> models, string baseDirAbs)
+        {
+            List<string> uris = new List<string>();
+            if (models == null || string.IsNullOrEmpty(baseDirAbs))
+            {
+                return uris;
+            }
+
+            foreach (IProjectModel child in models)
+            {
+                if (BelongsToDir(child, baseDirAbs))
+                {
+                    try
+                    {
+                        uris.Add(child.Uri.AsAbsoluteUri);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            return uris;
+        }
+
+        /// <summary>
+        /// Удаление детей parent, появившихся после снимка (diff по реестру, OrdinalIgnoreCase).
+        /// Ошибки удаления не глотаются молча — логируются в bridge.log.
+        /// </summary>
+        public static void RemoveNewChildren(
+            IProjectModel parent, IEnumerable<IProjectModel> modelsAfter, string baseDirAbs, List<string> beforeUris)
+        {
+            if (parent == null || modelsAfter == null || string.IsNullOrEmpty(baseDirAbs) || beforeUris == null)
+            {
+                return;
+            }
+
+            HashSet<string> before = new HashSet<string>(beforeUris, StringComparer.OrdinalIgnoreCase);
+            foreach (IProjectModel child in modelsAfter)
+            {
+                if (!BelongsToDir(child, baseDirAbs))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    string uri = child.Uri.AsAbsoluteUri;
+                    if (!string.IsNullOrEmpty(uri) && !before.Contains(uri))
+                    {
+                        parent.Remove(child, false);
+                        BridgeLog.Warn("orphan cleanup: removed new child " + uri);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    BridgeLog.Warn("orphan cleanup failed: " + ex.Message);
+                }
+            }
         }
     }
 }

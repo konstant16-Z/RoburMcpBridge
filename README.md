@@ -11,9 +11,16 @@ C# Bridge → Robur.
 
 | Variant | Версия платформы | Сборка | Статус |
 |---|---|---|---|
-| Robur edu | 16.0.62.12 | v0.3.8.1 (bind 16.0.62.12) | ✅ Production-ready |
-| Robur rail | 16.0.50.8 | r50-флейвор (bind 16.0.50.7) | ⚠️ PARTIAL_RUNTIME |
-| Robur production | — | — | BLOCKED (лицензия) |
+| Robur edu | 16.0.62.12 | v0.3.9 (bind 16.0.62.12) | ✅ Полная функциональность (12 MCP tools) |
+| Robur rail | 16.0.50.8 | r50-флейвор (bind 16.0.50.7) | ✅ Базовые операции (A1 + rail_probe); `project_*` не проверены |
+| Другие редакции | — | — | Не проверено (в тестах не участвовали) |
+
+> **О редакциях Robur.** edu-редакция содержит полную функциональность MCP-моста.
+> Отличие от других редакций — защита и **блокировка штатного UI-экспорта**.
+> MCP-мост работает независимо от этого ограничения: он использует
+> `Plugins.Execute(uid, args)`, а не UI-команды. Регистрация `[cmd]`-команд
+> (в том числе `rail.export_json`/`rmepy_*` через RailModelExporterPy)
+> в edu не ограничена.
 
 Кросс-версия: r50-DLL (bind 16.0.50.7) работает и на 16.0.50.8 (вниз по редиректу), и на
 16.0.62.12 (вверх) — проверено живьём в обе стороны (отчёт 27). Правило: запрошенная версия
@@ -27,7 +34,7 @@ C# Bridge → Robur.
 
 Быстрая проверка после установки: `python tests/pipe_integration_client.py` → «A1 pipe-проверки PASSED».
 
-## Tools (6)
+## Tools (12)
 
 | Tool | Назначение |
 |---|---|
@@ -37,11 +44,18 @@ C# Bridge → Robur.
 | `robur_job_status` | Async poll (QUEUED/RUNNING/DONE/ERROR) |
 | `robur_open_project` | Открытие проекта по пути |
 | `robur_create_project` | Создание проекта (sync/async) |
+| `robur_get_active_project` | Что открыто: alias, uri, modified (v0.3.9) |
+| `robur_list_models` | Дерево проекта: pathid/name/modelType/uri (v0.3.9) |
+| `robur_activate_item` | «Сделать текущим» узел дерева (v0.3.9) |
+| `robur_save_project` | Сохранить открытый проект (v0.3.9) |
+| `robur_create_model` | Новый узел модели (dtm / application/dwg / из дерева) (v0.3.9) |
+| `robur_create_folder` | Новая папка в дереве (идемпотентно) (v0.3.9) |
 
 ## Не проверено
 
-- Robur production — BLOCKED (лицензия)
-- `bridge_project_*` на Rail 16.0.50.8 (PARTIAL_RUNTIME)
+- `bridge_project_*` на Rail 16.0.50.8 (project_* tools — только edu 16.0.62.12).
+- Другие редакции Robur — в тестах не участвовали.
+- Gateway (offline HTTP :8010) — отдельная фаза, auth fix before push.
 
 ## Документация
 
@@ -50,4 +64,4 @@ C# Bridge → Robur.
 - [plugin-registry/RoburMcpBridge/TESTS.md](plugin-registry/RoburMcpBridge/TESTS.md) ·
   [TRANSPORT_TESTS.md](plugin-registry/RoburMcpBridge/TRANSPORT_TESTS.md) ·
   [LIFECYCLE_TESTS.md](plugin-registry/RoburMcpBridge/LIFECYCLE_TESTS.md) — реестры тестов
-- [reports/](reports/) — отчёты 00–28; [CHANGELOG.md](CHANGELOG.md) — история версий
+- [reports/](reports/) — отчёты 00–30; [CHANGELOG.md](CHANGELOG.md) — история версий

@@ -63,7 +63,25 @@ INSTRUCTIONS = (
     "completed; if this cannot be verified, report an uncertain outcome and do not retry automatically. "
     "If state=QUEUED with elapsedMs > 60000, the UI thread may be busy with another command or a modal "
     "dialog. Keep polling robur_job_status; do not retry the original command. If the state persists "
-    "beyond 300000 ms, inspect the Robur UI and investigate a possible modal-dialog block."
+    "beyond 300000 ms, inspect the Robur UI and investigate a possible modal-dialog block. "
+    "Project structure (v0.3.9): robur_get_active_project reports what is open; robur_list_models gives "
+    "the project tree with pathid chains — use pathids to address items in robur_activate_item, "
+    "robur_create_model and robur_create_folder. In robur_list_models, total counts every node of the "
+    "tree (folders and root included) while count is after the model_type filter. robur_create_model "
+    "accepts dtm and application/dwg only (document extension .sfcx/.dwp is appended automatically; "
+    "road/rail/culvert models are created from the Robur UI); it is NOT idempotent, so do not retry "
+    "after an unknown outcome; when the requested name is taken it creates <name>(1) and reports "
+    "deduplicated=true (not an error). robur_create_folder is idempotent: it returns the existing "
+    "node with existing=true instead of duplicating; a name occupied by a non-folder item is "
+    "rejected (INVALID_ARGS). robur_activate_item: plan models get planLayerActivated=true; drawings "
+    "get editorWindowActivated=true (their window is brought to front — plan-layer activation does "
+    "not apply to them). robur_open_project and robur_create_project only accept locations inside "
+    "Robur's trusted storages (PROJECT_NOT_TRUSTED otherwise). After robur_save_project, verify the "
+    "modified flag via robur_get_active_project instead of retrying blindly. Concurrency (v0.4.0): a "
+    "synchronous robur_execute monopolizes the bridge — ping/job_status/list_commands wait until it "
+    "finishes or times out; TIMED_OUT_RUNNING does NOT guarantee the command was cancelled, it may "
+    "still be running — for non-idempotent commands (project create, create_model) do not rely on "
+    "the timeout as a cancel."
 )
 
 
@@ -263,7 +281,7 @@ def build_server(bridge: BridgeClient) -> MCPServer:
     ) -> dict[str, Any]:
         """Creates a new empty Robur project and opens it, without any dialog. The project is not shown as a template dialogue; an empty project is created.
 
-        bridge_project_create takes 28-120 s. Synchronous mode (default) may exceed MCP client timeouts (Claude Desktop 60 s, Cursor 60 s). Prefer async_=True: returns {jobId, state=QUEUED} immediately; poll with robur_job_status every 1-3 s."""
+        The project is created inside a subfolder named after the project (<folder>/<name>/<name>.rbprojx) so project files do not mix with other projects. bridge_project_create takes 28-120 s. Synchronous mode (default) may exceed MCP client timeouts (Claude Desktop 60 s, Cursor 60 s). Prefer async_=True: returns {jobId, state=QUEUED} immediately; poll with robur_job_status every 1-3 s."""
         cleaned = (name or "").strip()
         if not cleaned:
             raise ToolError("'name' must be a non-empty string.")
@@ -280,6 +298,152 @@ def build_server(bridge: BridgeClient) -> MCPServer:
             args=[cleaned, location, alias, chosen],
             timeout_ms=PROJECT_TIMEOUT_MS,
             async_=async_,
+        )
+
+    # ---- v0.3.9: project_* tools — структура открытого проекта (ТЗ_039 §4) ----
+
+    @mcp.tool()
+    def robur_get_active_project() -> dict[str, Any]:
+        """Reads what is currently open in Robur: {opened, alias, uri, modified, modelType}. Safe to call any time; opened=false means Robur is on the start page."""
+        return _call(
+            bridge,
+            "execute",
+            idempotent=True,
+            read_timeout=QUICK_READ_TIMEOUT,
+            uid="bridge_project_get_active",
+            args=[],
+            timeout_ms=PROJECT_TIMEOUT_MS,
+        )
+
+    @mcp.tool()
+    def robur_list_models(
+        model_type: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional exact model type filter, e.g. dtm, rail, road, folder, application/dwg. "
+                    "Omit to list every node of the project tree."
+                )
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Lists nodes of the open project tree as [{pathid, name, modelType, uri, parentUri, childCount, opened}]. pathid is the ':'-chain used to address items in other project tools.
+
+        total counts EVERY node of the tree (folders and the project root included); count is the number of entries returned after the model_type filter. A big total with a small count is normal — it is not data loss."""
+        cleaned = model_type.strip() if isinstance(model_type, str) and model_type.strip() else None
+        return _call(
+            bridge,
+            "execute",
+            idempotent=True,
+            read_timeout=PROJECT_READ_TIMEOUT,
+            uid="bridge_project_list_models",
+            args=[cleaned],
+            timeout_ms=PROJECT_TIMEOUT_MS,
+        )
+
+    @mcp.tool()
+    def robur_activate_item(
+        pathid_or_name: Annotated[
+            str,
+            Field(
+                description=(
+                    "Either a pathid (contains ':') from robur_list_models or an exact item name "
+                    "(file name or human name, case-insensitive). Ambiguous names are rejected."
+                )
+            ),
+        ],
+    ) -> dict[str, Any]:
+        """Makes a project tree item current. Plan models (road/rail/dtm): opens the item and switches the plan-window layer (planLayerActivated=true) so model-specific tools see it. Drawings and other document models: their editor window is brought to front (editorWindowActivated=true) — headless plan-layer activation does not apply to them. Changes the active context."""
+        target = (pathid_or_name or "").strip()
+        if not target:
+            raise ToolError("'pathid_or_name' must be a non-empty string.")
+        log.info("robur_activate_item target=%s", target)
+        return _call(
+            bridge,
+            "execute",
+            idempotent=False,
+            read_timeout=PROJECT_READ_TIMEOUT,
+            uid="bridge_project_activate_item",
+            args=[target],
+            timeout_ms=PROJECT_TIMEOUT_MS,
+        )
+
+    @mcp.tool()
+    def robur_save_project() -> dict[str, Any]:
+        """Saves the open project (same as Ctrl+S). Do not retry automatically after a timeout: the save may still complete — check robur_get_active_project (modified flag) first."""
+        log.info("robur_save_project")
+        return _call(
+            bridge,
+            "execute",
+            idempotent=False,
+            read_timeout=PROJECT_READ_TIMEOUT,
+            uid="bridge_project_save",
+            args=[],
+            timeout_ms=PROJECT_TIMEOUT_MS,
+        )
+
+    @mcp.tool()
+    def robur_create_model(
+        model_type: Annotated[
+            str,
+            Field(
+                description=(
+                    "Model type for the new node: 'dtm' (terrain surface) or 'application/dwg' (drawing), "
+                    "or a model type already present in the project tree. Unknown types are rejected "
+                    "(INVALID_ARGS); a null result means a failed license check (MODEL_CREATE_FAILED)."
+                )
+            ),
+        ],
+        folder_pathid: Annotated[
+            str | None,
+            Field(description="Folder pathid from robur_list_models. Omit to create in the project root."),
+        ] = None,
+        preferred_name: Annotated[
+            str | None,
+            Field(description="Preferred node name; duplicates get a (1), (2)... suffix automatically."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Creates a new model node in the open project tree. Allowed types: dtm (terrain surface, .sfcx) and application/dwg (drawing, .dwp). Not idempotent: a retry after an unknown outcome may create a duplicate.
+
+        The document extension is appended automatically when missing (a bare name would create a node without the document). If the name is taken, the node is created as <name>(1) — deduplicated=true, not an error. Other model types (road, rail, culvert...) are created from the Robur UI."""
+        cleaned_type = (model_type or "").strip()
+        if not cleaned_type:
+            raise ToolError("'model_type' must be a non-empty string.")
+        folder = folder_pathid.strip() if isinstance(folder_pathid, str) and folder_pathid.strip() else None
+        name = preferred_name.strip() if isinstance(preferred_name, str) and preferred_name.strip() else None
+        log.info("robur_create_model type=%s folder=%s", cleaned_type, folder)
+        return _call(
+            bridge,
+            "execute",
+            idempotent=False,
+            read_timeout=PROJECT_READ_TIMEOUT,
+            uid="bridge_project_create_model",
+            args=[folder, cleaned_type, name],
+            timeout_ms=PROJECT_TIMEOUT_MS,
+        )
+
+    @mcp.tool()
+    def robur_create_folder(
+        name: Annotated[str, Field(description="Folder name to create.")],
+        parent_pathid: Annotated[
+            str | None,
+            Field(description="Parent folder pathid from robur_list_models. Omit to create in the project root."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Creates a folder node in the open project tree. Idempotent: an existing folder with the same name in the same parent is returned with existing=true instead of duplicating."""
+        cleaned = (name or "").strip()
+        if not cleaned:
+            raise ToolError("'name' must be a non-empty string.")
+        parent = parent_pathid.strip() if isinstance(parent_pathid, str) and parent_pathid.strip() else None
+        log.info("robur_create_folder name=%s parent=%s", cleaned, parent)
+        return _call(
+            bridge,
+            "execute",
+            idempotent=True,
+            read_timeout=PROJECT_READ_TIMEOUT,
+            uid="bridge_project_create_folder",
+            args=[parent, cleaned],
+            timeout_ms=PROJECT_TIMEOUT_MS,
         )
 
     return mcp
