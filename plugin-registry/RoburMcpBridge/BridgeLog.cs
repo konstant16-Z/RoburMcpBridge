@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeLog (v0.4.2; журнал bridge.log (без изменений с ТЗ_038))
+// RoburMcpBridge — BridgeLog (v0.4.3; журнал bridge.log (без изменений с ТЗ_038))
 using System;
 using System.Diagnostics;
 using System.Globalization;

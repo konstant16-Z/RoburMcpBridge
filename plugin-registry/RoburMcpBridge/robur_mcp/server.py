@@ -76,7 +76,9 @@ INSTRUCTIONS = (
     "rejected (INVALID_ARGS). robur_activate_item: plan models get planLayerActivated=true; drawings "
     "get editorWindowActivated=true (their window is brought to front — plan-layer activation does "
     "not apply to them). robur_open_project and robur_create_project only accept locations inside "
-    "Robur's trusted storages (PROJECT_NOT_TRUSTED otherwise). After robur_save_project, verify the "
+    "Robur's trusted storages (PROJECT_NOT_TRUSTED otherwise). robur_close_project closes the "
+    "project headlessly (unsaved changes are saved first; afterwards robur_get_active_project "
+    "reports opened=false). After robur_save_project, verify the "
     "modified flag via robur_get_active_project instead of retrying blindly. Concurrency (v0.4.0): a "
     "synchronous robur_execute monopolizes the bridge — ping/job_status/list_commands wait until it "
     "finishes or times out; TIMED_OUT_RUNNING does NOT guarantee the command was cancelled, it may "
@@ -371,6 +373,21 @@ def build_server(bridge: BridgeClient) -> MCPServer:
             read_timeout=PROJECT_READ_TIMEOUT,
             uid="bridge_project_activate_item",
             args=[target],
+            timeout_ms=PROJECT_TIMEOUT_MS,
+        )
+
+    @mcp.tool()
+    def robur_close_project() -> dict[str, Any]:
+        """Closes ALL open Robur projects without any dialog (a second call reports PROJECT_NOT_OPENED). For each project with unsaved changes the changes are SAVED first (default — save, not discard; a save failure leaves that project open). Response: {closed: <count>, saved, failed, total, projects: [{alias, uri, saved, closed, hadChanges, error?}]}. After this call robur_get_active_project reports opened=false."""
+
+        log.info("robur_close_project")
+        return _call(
+            bridge,
+            "execute",
+            idempotent=False,
+            read_timeout=PROJECT_READ_TIMEOUT,
+            uid="bridge_project_close",
+            args=[],
             timeout_ms=PROJECT_TIMEOUT_MS,
         )
 

@@ -5,6 +5,21 @@
 [TRANSPORT_TESTS.md](plugin-registry/RoburMcpBridge/TRANSPORT_TESTS.md),
 [LIFECYCLE_TESTS.md](plugin-registry/RoburMcpBridge/LIFECYCLE_TESTS.md)).
 
+## v0.4.3 (2026-11-15) — bridge_project_close: headless-закрытие проекта (запрос пользователя)
+
+- **Новая команда/tool**: `bridge_project_close` / `robur_close_project` (Tools 13) — закрывает
+  **ВСЕ открытые проекты** без участия человека (коррекция: create/open оставляют прежние
+  открытыми — закрывался только активный, остальные висели). Для каждого с `Modified` —
+  сначала `Save()` (по умолчанию — сохранить, не discard), затем `Project.Close()`. Диалог
+  SaveRequest не открывается. Ответ `{closed, saved, failed, total, projects: [...]}`.
+- Ответ: `{closed, saved, hadChanges}`; коды: `PROJECT_NOT_OPENED`, `SAVE_FAILED`
+  (сбой сохранения — проект НЕ закрывается), `PROJECT_CLOSE_FAILED` (новый).
+- Live (edu 16.0.62.12): close с несохранёнными изменениями → saved=true; переоткрытие
+  проекта подтверждает сохранённые узлы (папка + модель); повтор → `PROJECT_NOT_OPENED`.
+  Замечание: ProjectList в edu содержит 1 проект — open/create автоматически закрывают
+  предыдущий; накопление открытых возникает в UI-сеансах — close-all покрывает и его.
+- Allowlist: +`bridge_project_close` (13 UID).
+
 ## v0.4.2 (2026-11-15) — исправление находок аудита v0.4.1 (ТЗ v0.4.2, отчёт 33)
 
 ### High
@@ -41,11 +56,42 @@
   подключена к сборке (csproj Target `CheckBanners`) и к git pre-commit hook. Рассинхрон
   баннеров возникал дважды (v0.4.0/v0.4.1) — цель поймала реальный случай на первой же
   сборке v0.4.2.
+- **NormalizeClientPath** (live-находка): клиентские пути с удвоенными бэкслешами
+  ("C:\a\\b") роняли net48 `Path.GetFullPath` (`ArgumentException` →
+  `PLUGIN_EXECUTION_FAILED`); схлопывание серий \ и / в один \, UNC-префикс
+  (ровно два ведущих) сохраняется. C# unit: 8 кейсов (двойные/нормальный/forward/
+  UNC-«перестарание»/null/пустая/граничные).
+
+### Патч по аудиту v0.4.2 (ТЗ v0.4.3-патч, отчёт 33 addendum)
+- **M-1**: reserved-имена с несколькими точками (`CON.tar.gz`, `COM1.a.b`) — base до
+  первой точки (`GetFileNameWithoutExtension` давал «CON.tar» и промахивался).
+- **M-2**: в бюджет санитайзера — ФАКТИЧЕСКИЙ вклад входа (`state.Bytes += byteCount`);
+  много-байтовые строки 32–64K символов больше не недооцениваются (бюджет получал +65536
+  при фактических 80–131 KB).
+- **L-1**: маркер `[Truncated]`/`Truncated=true` — только при РЕАЛЬНОМ усечении по
+  символам (`charLimit < s.Length`); для много-байтовых строк ≤ MaxStringLength данные
+  полны и не помечаются усечёнными.
+- **L-2**: `Directory.CreateDirectory` → `PROJECT_CREATE_FAILED` с деталями (сбой ФС).
+- **UNC edge**: 4+ ведущих бэкслешей → ровно два; 1 ведущий (rooted) — без изменений.
+
+### Патч по аудиту v0.4.2 (ТЗ v0.4.3-патч, отчёт 33 addendum)
+- **M-1**: reserved-имена с несколькими точками (`CON.tar.gz`, `COM1.a.b`) — base до
+  первой точки (`GetFileNameWithoutExtension` давал «CON.tar» и промахивался).
+- **M-2**: в бюджет санитайзера — ФАКТИЧЕСКИЙ вклад входа (`state.Bytes += byteCount`);
+  много-байтовые строки 32–64K символов больше не недооцениваются (бюджет получал +65536
+  при фактических 80–131 KB).
+- **L-1**: маркер `[Truncated]`/`Truncated=true` — только при РЕАЛЬНОМ усечении по
+  символам (`charLimit < s.Length`); для много-байтовых строк ≤ MaxStringLength данные
+  полны и не помечаются усечёнными.
+- **L-2**: `Directory.CreateDirectory` → `PROJECT_CREATE_FAILED` с деталями (сбой ФС).
+- **UNC edge**: 4+ ведущих бэкслешей → ровно два; 1 ведущий (rooted) — без изменений.
 
 ### Верификация
-Сборка 0/0 (CheckBanners OK); pytest 54 PASSED (+test_activate_item_newly_opened_flag);
-C# unit `ProjectToolsTests` 14/14 (H-1 40K кириллицы/ASCII, IsInsideDirOrEqual, reserved
-с расширением); live edu 16.0.62.12 — A1, struct (H-2/M-1/L-5/L-8), e2e 19/19.
+Сборка 0/0 (CheckBanners OK); pytest 54 PASSED (+test_activate_item_newly_opened_flag,
++test_close_project_passes_through); C# unit `ProjectToolsTests` 22/22 (много-байтовые
+строки, IsInsideDirOrEqual, NormalizeClientPath 8+6 кейсов, reserved-многоточечный,
+байтовый бюджет); live edu 16.0.62.12 — A1, struct 46 PASS (H-2 live — Form2-зависим),
+e2e 19/19.
 
 ## v0.4.1 (2026-11-15) — аудит v0.4.0 + 3.6 (ТЗ v0.4.1, отчёт 32)
 

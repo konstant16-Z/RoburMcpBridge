@@ -4,9 +4,9 @@
 **Правило статуса:** каждый ID имеет ровно один статус: PASSED / NOT_COVERED / MANUAL / NOT_RUN / MOVED.
 Тип доказательства указывается отдельно (Live / Automated test / Unit / Code inspection / Documentation) и не заменяет статус.
 **Смежные реестры (ID не дублируются):** [TRANSPORT_TESTS.md](TRANSPORT_TESTS.md) — W/T; [LIFECYCLE_TESTS.md](LIFECYCLE_TESTS.md) — LC/LJ/R.
-Требования M1–M8 — ТЗ rev.6 §9 (Python MCP), M9–M11 — ТЗ_039 §7 (project_* tools), M12–M15 — аудит v0.3.9 §3.2 (предложены ревьюером как M15–M18; перенумерованы без дыр, маппинг в отчёте 30 §3.2), M16–M24 — ТЗ v0.4.0 §7 (аудит v0.3.9; M24 — находка live-приёмки v0.4.0), M25–M36 — ТЗ v0.4.1 §7, M39–M44 — ТЗ v0.4.2 §5, N1–N15 — rev.5 C2, A1–A9 — ТЗ_036 §6, U1-x — отчёт 22 (§2.2).
+Требования M1–M8 — ТЗ rev.6 §9 (Python MCP), M9–M11 — ТЗ_039 §7 (project_* tools), M12–M15 — аудит v0.3.9 §3.2 (предложены ревьюером как M15–M18; перенумерованы без дыр, маппинг в отчёте 30 §3.2), M16–M24 — ТЗ v0.4.0 §7 (аудит v0.3.9; M24 — находка live-приёмки v0.4.0), M25–M36 — ТЗ v0.4.1 §7, M39–M45 — ТЗ v0.4.2 §5, M46 — v0.4.3 (close), M47–M50 — ТЗ v0.4.3-патч, N1–N15 — rev.5 C2, A1–A9 — ТЗ_036 §6, U1-x — отчёт 22 (§2.2).
 
-## MCP SDK layer (server.py) — M1–M44
+## MCP SDK layer (server.py) — M1–M50
 
 | ID | Требование | Тест / источник | Файл / расположение | Тип доказательства | Статус |
 |---|---|---|---|---|---|
@@ -55,6 +55,11 @@
 | M43 | ТЗ v0.4.2 L-5: activate_item несёт newlyOpened/isOpen | pytest test_activate_item_newly_opened_flag + live dwg-блок (isOpen=true) | test_server.py; tests/python/project_struct_probe.py | Automated test + Live | PASSED |
 | M44 | ТЗ v0.4.2 L-8: два dwg в одной папке — окна активируются раздельно (опасение по хостовому GetWindowUid не подтвердилось) | struct-проба «L-8 (v0.4.2): два dwg … оба окна активируются» | tests/python/project_struct_probe.py | Live | PASSED |
 | M45 | ТЗ v0.4.2 инфраструктура: баннер каждого .cs = BridgeVersion (check_banners.py; csproj Target CheckBanners + pre-commit hook) | скрипт + цель сборки: негативный тест рассинхрона → FAILED/блок сборки | scripts/check_banners.py; RoburMcpBridge.csproj | Automated check | PASSED |
+| M46 | v0.4.3: bridge_project_close — закрывает ВСЕ открытые проекты headlessly с автосохранением (Modified → Save → Close; повтор → PROJECT_NOT_OPENED; переоткрытие подтверждает сохранённые узлы) | live: 2 открытых проекта → close → {closed:1, saved:1, total:1} (open/create в edu закрывают предыдущий); get_active{opened:false}; повтор PROJECT_NOT_OPENED; переоткрытие с «Для-закрытия»/«Проверка»; pytest test_close_project_passes_through (multi-формат ответа) | live-скрипт (диагностика 2026-11-15); pytest test_close_project_passes_through | Live + Automated test | PASSED |
+| M47 | ТЗ v0.4.3-патч M-1: reserved с несколькими точками (CON.tar.gz, COM1.a.b → INVALID_ARGS; CONSOLE.x, COM10.tar → OK) | C# unit Test_V043_Sanitize_ReservedMultiDot | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
+| M48 | ТЗ v0.4.3-патч M-2/L-1: budget — фактический вклад (40K кириллицы → Bytes=80000); L-1: без ложного маркера при s.Length ≤ MaxStringLength; 70K ASCII → маркер при реальном усечении | C# unit Test_V043_Sanitize_BytesBudgetActual (2 кейса) | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
+| M49 | ТЗ v0.4.3-патч L-2: CreateDirectory при сбое ФС → PROJECT_CREATE_FAILED с деталями | Code inspection Module.cs (try/catch вокруг CreateDirectory) | Module.cs | Code inspection (bridge) | PASSED; live-отказ ФС недоступен — NOT_COVERED |
+| M50 | ТЗ v0.4.3-патч UNC edge: 4+ ведущих бэкслешей → ровно два; 1 ведущий (rooted) — без изменений; двойной mid-path → одинарный | C# unit Test_V043_NormalizeClientPath_UNC (6 кейсов) | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
 
 ## Протокол клиента (bridge_client.py) — N1–N15
 

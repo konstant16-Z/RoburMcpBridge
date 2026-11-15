@@ -238,6 +238,7 @@
 | `UI_BUSY` | **v0.4.0 M9**: `list_commands` при занятом/недоступном UI-потоке — точный код вместо «пустого каталога». **Расширение v0.4.1 M-11**: `create_model`/`create_folder` при `TransactionManager.ActionIsExecuting` (гонка с UI-Undo) — повторить через короткий интервал |
 | `PROJECT_FOLDER_CONFLICT` | **`bridge_project_create` (v0.4.1 M-8)**: подпапка `<folder>/<sanitizedName>/` существует и непуста — проект не создаётся (защита от затирания неполного проекта после `TIMED_OUT_RUNNING`); выбрать другое имя или очистить папку |
 | `PATH_TOO_LONG` | **`bridge_project_create` (v0.4.1 H-5)**: путь до `.rbprojx` длиннее `MaxProjectPathLength` (200) — net48, long path не гарантирован; сократить имя/папку |
+| `PROJECT_CLOSE_FAILED` | **`bridge_project_close` (v0.4.3)**: `Project.Close()` бросил или вернул false |
 | `COMMAND_LOCKED_OR_REJECTED` | `MessageException` (по цепочке базовых типов), текст обрезается до 2000 символов |
 | `COMMAND_CANCELLED` | `OperationCanceledException` |
 | `PLUGIN_EXECUTION_FAILED` | `Exception0` Robur (текст не отдаётся — в нём stack trace и аргументы) |
@@ -285,6 +286,13 @@
     повтор после неизвестного исхода — сначала `bridge_project_get_active`. Ответ несёт
     `newlyOpened` (открыто ЭТИМ вызовом) и `isOpen` (открыто сейчас после активации)
     (v0.4.2 L-5).
+  * `bridge_project_close` (v0.4.3) — закрывает ВСЕ открытые проекты headlessly, БЕЗ
+    диалога сохранения: для каждого с `Modified` сначала `Save()` (по умолчанию —
+    сохранить; при сбое сохранения проект НЕ закрывается → `SAVE_FAILED` в его записи).
+    Ответ: `{closed: <кол-во>, saved, failed, total, projects: [{alias, uri, hadChanges,
+    saved, closed, error?}]}`. После закрытия `get_active` → `opened:false`; повтор
+    → `PROJECT_NOT_OPENED`. Сбой Close() у отдельного проекта — `error` в его записи,
+    общий статус остаётся ok.
   * `bridge_project_create_model` — **не идемпотентен**: повтор после неизвестного
     исхода может создать дубль узла (mkitem не проверяет существование).
   * `bridge_project_create_folder` — идемпотентен по (parent, name): существующая папка

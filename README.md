@@ -34,7 +34,7 @@ C# Bridge → Robur.
 
 Быстрая проверка после установки: `python tests/pipe_integration_client.py` → «A1 pipe-проверки PASSED».
 
-## Tools (12)
+## Tools (13)
 
 | Tool | Назначение |
 |---|---|
@@ -50,6 +50,7 @@ C# Bridge → Robur.
 | `robur_save_project` | Сохранить открытый проект (v0.3.9) |
 | `robur_create_model` | Новый узел модели (dtm / application/dwg / из дерева) (v0.3.9) |
 | `robur_create_folder` | Новая папка в дереве (идемпотентно) (v0.3.9) |
+| `robur_close_project` | Закрыть проект headlessly (несохранённое — сохранить) (v0.4.3) |
 
 ## Не проверено
 

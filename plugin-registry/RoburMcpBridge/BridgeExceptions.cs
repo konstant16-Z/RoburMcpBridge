@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeExceptions (v0.4.2; исключения моста (без изменений с ТЗ_038))
+// RoburMcpBridge — BridgeExceptions (v0.4.3; исключения моста (без изменений с ТЗ_038))
 using System;
 
 

@@ -1,4 +1,4 @@
-// RoburMcpBridge — ProjectArgs (v0.4.2; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
+// RoburMcpBridge — ProjectArgs (v0.4.3; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
 // ModelProject.GetModelIds(), ТЗ v0.4.0: GetChilds контейнеров наполняется лениво из SoftReferences
 // и у свежесозданных/незагруженных папок пуст — наблюдение приёмки v0.3.9 и отчёт 31)
 using System;
@@ -112,32 +112,42 @@ namespace RoburMcpBridge
                 return path;
             }
 
-            bool unc = path.StartsWith(@"\\", StringComparison.Ordinal);
-            string head = unc ? @"\\" : string.Empty;
-            string body = unc ? path.Substring(2) : path;
-
-            var parts = new List<string>();
-            int i = 0;
-            while (i < body.Length)
+            // ТЗ v0.4.3 UNC edge: считаем ВЕДУЩИЕ разделители; ≥2 → префикс \\ (UNC),
+            // ==1 → \ (rooted), 0 → без префикса; остаток схлопываем без ведущих.
+            // Раньше "\\\\server\\share" давал "\\\server\share" (три ведущих).
+            int leading = 0;
+            while (leading < path.Length && (path[leading] == '\\' || path[leading] == '/'))
             {
-                char ch = body[i];
-                if (ch == '\' || ch == '/')
+                leading++;
+            }
+
+            bool uncLeading = leading >= 2;
+            string prefix = uncLeading ? @"\\"
+                : (leading > 0 ? "\\" : string.Empty);
+
+            string rest = path.Substring(leading);
+            var sb = new System.Text.StringBuilder(prefix.Length + rest.Length);
+            sb.Append(prefix);
+            int i = 0;
+            while (i < rest.Length)
+            {
+                char ch = rest[i];
+                if (ch == '\\' || ch == '/')
                 {
-                    parts.Add("\\");
-                    while (i < body.Length && (body[i] == '\' || body[i] == '/'))
+                    sb.Append('\\');
+                    while (i < rest.Length && (rest[i] == '\\' || rest[i] == '/'))
                     {
                         i++;
                     }
                 }
                 else
                 {
-                    parts.Add(ch.ToString());
+                    sb.Append(ch);
                     i++;
                 }
             }
 
-            string result = head + string.Concat(parts);
-            return unc ? result : result.TrimStart('\');
+            return sb.ToString();
         }
 
         /// <summary>
@@ -195,10 +205,12 @@ namespace RoburMcpBridge
                 return "name is empty after sanitization: " + name;
             }
 
-            // 4) зарезервированные имена Windows — по базовому имени БЕЗ расширения:
-            //    «CON.txt» Windows резолвит в устройство так же, как «CON» (ТЗ v0.4.2 M-2)
-            if (ReservedWindowsNames.Contains(clean) ||
-                ReservedWindowsNames.Contains(Path.GetFileNameWithoutExtension(clean)))
+            // 4) зарезервированные имена Windows — по имени ДО ПЕРВОЙ точки:
+            //    «CON.txt» и «CON.tar.gz» Windows резолвит в устройство так же, как «CON»
+            //    (GetFileNameWithoutExtension давал «CON.tar» и промахивался — ТЗ v0.4.3 M-1)
+            int firstDot = clean.IndexOf('.');
+            string baseName = firstDot < 0 ? clean : clean.Substring(0, firstDot);
+            if (ReservedWindowsNames.Contains(clean) || ReservedWindowsNames.Contains(baseName))
             {
                 return "name is a reserved Windows device name: " + clean;
             }

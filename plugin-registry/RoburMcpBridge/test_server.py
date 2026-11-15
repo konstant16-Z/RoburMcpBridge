@@ -63,6 +63,7 @@ async def test_tools_are_listed():
         "robur_save_project",
         "robur_create_model",
         "robur_create_folder",
+        "robur_close_project",
     }
 
 
@@ -102,6 +103,23 @@ async def test_create_project_async_flag_passes_through():
     assert not result.is_error
     assert bridge.calls == [("execute", "bridge_project_create", ["road1", None, "rbproj", None])]
     assert bridge.kwargs[-1]["async_"] is True
+
+
+@pytest.mark.anyio
+async def test_close_project_passes_through():
+    # v0.4.3: robur_close_project → bridge_project_close без аргументов
+    bridge = FakeBridge(ok({
+        "status": "ok", "closed": 2, "saved": 1, "failed": 0, "total": 2,
+        "projects": [
+            {"alias": "rbproj", "uri": "C:/p/a/a.rbprojx", "hadChanges": True, "saved": True, "closed": True},
+            {"alias": "rbproj", "uri": "C:/p/b/b.rbprojx", "hadChanges": False, "saved": False, "closed": True},
+        ],
+    }))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_close_project", {})
+    assert not result.is_error
+    assert bridge.calls == [("execute", "bridge_project_close", [])]
+    assert "closed" in text_of(result)
 
 
 @pytest.mark.anyio

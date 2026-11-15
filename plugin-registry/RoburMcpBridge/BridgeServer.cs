@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeServer (v0.4.2; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
+// RoburMcpBridge — BridgeServer (v0.4.3; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
 using System.IO;
 using System;
 using System.Collections;
@@ -502,6 +502,7 @@ namespace RoburMcpBridge
                 case "PROJECT_NOT_TRUSTED": return "ProjectNotTrusted";      // ТЗ v0.4.0 L3
                 case "PROJECT_FOLDER_CONFLICT": return "ProjectFolderConflict"; // ТЗ v0.4.1 M-8
                 case "PATH_TOO_LONG": return "PathTooLong";                  // ТЗ v0.4.1 H-5
+                case "PROJECT_CLOSE_FAILED": return "ProjectCloseFailed"; // v0.4.3
                 case "ITEM_NOT_FOUND": return "ItemNotFound";
                 case "ITEM_AMBIGUOUS": return "ItemAmbiguous";
                 case "ACTIVATE_FAILED": return "ActivateFailed";             // ТЗ v0.4.0 M5
@@ -1489,20 +1490,24 @@ namespace RoburMcpBridge
             // и приводили к INTERNAL_ERROR; усекаем с маркером.
             if (obj is string)
             {
-                // ТЗ v0.4.2 H-1: байтовый лимит может превышаться МНОГО-байтовой строкой,
-                // длина которой меньше лимита (40000 кириллических символов = 80000 байт >
-                // 65536) — Substring по лимиту байтов бросал ArgumentOutOfRangeException.
-                // Усечение — по символам: Math.Min(s.Length, MaxStringLength).
+                // ТЗ v0.4.2 H-1 + v0.4.3 M-2/L-1: байтовый лимит может превышаться
+                // МНОГО-байтовой строкой, длина которой меньше лимита (40000 кириллических
+                // символов = 80000 байт > 65536) — усечение по СИМВОЛАМ и только при
+                // реальной потере данных (charLimit < s.Length): маркер без усечения
+                // вводил агента в заблуждение. В бюджет — ФАКТИЧЕСКИЙ вклад входа
+                // (byteCount), а не Math.Min — раньше много-байтовые строки
+                // недооценивались (ТЗ v0.4.3 M-2).
                 string s = (string)obj;
                 int byteCount = Encoding.UTF8.GetByteCount(s);
                 if (byteCount > BridgeConfig.MaxStringLength)
                 {
-                    state.Truncated = true;
                     int charLimit = Math.Min(s.Length, BridgeConfig.MaxStringLength);
-                    s = s.Substring(0, charLimit) + "[Truncated]";
-                    // ТЗ v0.4.2 L-3: консервативно — фактический вывод <= бюджета,
-                    // Truncated может сработать раньше, чем необходимо.
-                    state.Bytes += Math.Min(byteCount, BridgeConfig.MaxStringLength);
+                    if (charLimit < s.Length)
+                    {
+                        state.Truncated = true;
+                        s = s.Substring(0, charLimit) + "[Truncated]";
+                    }
+                    state.Bytes += byteCount;
                     return s;
                 }
                 state.Bytes += byteCount;

@@ -1,4 +1,4 @@
-// RoburMcpBridge — Module.cs (v0.4.2; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
+// RoburMcpBridge — Module.cs (v0.4.3; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -338,7 +338,18 @@ namespace RoburMcpBridge
 
             if (!folderExisted)
             {
-                Directory.CreateDirectory(fullFolder);
+                // ТЗ v0.4.3 L-2: сбой ФС — точный код PROJECT_CREATE_FAILED вместо
+                // PLUGIN_EXECUTION_FAILED без деталей.
+                try
+                {
+                    Directory.CreateDirectory(fullFolder);
+                }
+                catch (Exception ex)
+                {
+                    return ProjectArgs.ProjectError(
+                        "PROJECT_CREATE_FAILED",
+                        "cannot create project folder: " + fullFolder + " (" + ex.Message + ")");
+                }
             }
 
             Stopwatch watch = Stopwatch.StartNew();
@@ -661,6 +672,167 @@ namespace RoburMcpBridge
                 { "planLayerActivated", planLayerActivated },
                 { "editorWindowActivated", editorWindowActivated },
                 { "model", model }
+            };
+        }
+
+        [cmd("bridge_project_close")]
+        public object ProjectClose(object[] args)
+        {
+            try
+            {
+                return ProjectCloseCore(args);
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("bridge_project_close failed: " + ex);
+                throw;
+            }
+        }
+
+        private object ProjectCloseCore(object[] args)
+        {
+            // Коррекция (пользователь, v0.4.3): закрывать ВСЕ открытые проекты, а не только
+            // активный — каждый bridge_project_create/open оставляет прежний открытым, и
+            // после close «весело»: два проекта в UI. Без участия человека, по умолчанию —
+            // СОХРАНИТЬ: Modified → Save() до закрытия (CanClose проходит без диалога).
+            IApplicationHost host = ApplicationHost.Current;
+            if (host == null || host.ProjectList == null)
+            {
+                throw new InvalidOperationException("application host is not available");
+            }
+
+            // Снимок открытых проектов: закрытие мутирует ProjectList — итерируем копию
+            List<Project> open = new List<Project>();
+            try
+            {
+                foreach (Project p in host.ProjectList)
+                {
+                    if (p != null)
+                    {
+                        open.Add(p);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("bridge_project_close: ProjectList enumeration failed: " + ex.Message);
+                return ProjectArgs.ProjectError(
+                    "PROJECT_CLOSE_FAILED", "cannot enumerate open projects: " + ex.Message);
+            }
+
+            if (open.Count == 0)
+            {
+                return ProjectArgs.ProjectError(
+                    "PROJECT_NOT_OPENED",
+                    "no open projects — nothing to close (bridge_project_open / bridge_project_create)");
+            }
+
+            List<Dictionary<string, object>> projects = new List<Dictionary<string, object>>();
+            int closedCount = 0;
+            int savedCount = 0;
+            int failedCount = 0;
+            Stopwatch watch = Stopwatch.StartNew();
+
+            foreach (Project p in open)
+            {
+                string alias = null;
+                string uri = null;
+                try
+                {
+                    alias = p.Alias;
+                    uri = p.TargetProjectUri != null ? p.TargetProjectUri.AsAbsoluteUri : null;
+                }
+                catch
+                {
+                }
+
+                var entry = new Dictionary<string, object>
+                {
+                    { "alias", alias ?? string.Empty },
+                    { "uri", uri ?? string.Empty }
+                };
+
+                bool hadChanges = false;
+                // Modified/Save — только на ModelProject (на базовом Project их нет)
+                ModelProject mp = p as ModelProject;
+                if (mp != null)
+                {
+                    try
+                    {
+                        hadChanges = mp.Modified;
+                    }
+                    catch
+                    {
+                    }
+                }
+                entry["hadChanges"] = hadChanges;
+
+                if (hadChanges)
+                {
+                    // По умолчанию — СОХРАНИТЬ (CanClose = !Modified || Save — без диалога)
+                    try
+                    {
+                        mp.Save();
+                        savedCount++;
+                        entry["saved"] = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        BridgeLog.Warn("bridge_project_close: Save failed for " + uri + ": " + ex.Message);
+                        // Сбой сохранения — проект НЕ закрываем (данные важнее)
+                        entry["saved"] = false;
+                        entry["closed"] = false;
+                        entry["error"] = "save failed: " + ex.Message;
+                        projects.Add(entry);
+                        failedCount++;
+                        continue;
+                    }
+                }
+                else
+                {
+                    entry["saved"] = false;
+                }
+
+                try
+                {
+                    if (p.Close())
+                    {
+                        closedCount++;
+                        entry["closed"] = true;
+                    }
+                    else
+                    {
+                        entry["closed"] = false;
+                        entry["error"] = "Close() returned false";
+                        projects.Add(entry);
+                        failedCount++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    BridgeLog.Warn("bridge_project_close: Close failed for " + uri + ": " + ex.Message);
+                    entry["closed"] = false;
+                    entry["error"] = ex.Message;
+                    projects.Add(entry);
+                    failedCount++;
+                }
+
+                projects.Add(entry);
+            }
+
+            watch.Stop();
+            BridgeLog.Info("bridge_project_close: closed " + closedCount + "/" + open.Count +
+                " (saved " + savedCount + ", failed " + failedCount + ") in " +
+                watch.ElapsedMilliseconds + " ms");
+
+            return new Dictionary<string, object>
+            {
+                { "status", "ok" },
+                { "closed", closedCount },
+                { "saved", savedCount },
+                { "failed", failedCount },
+                { "total", open.Count },
+                { "projects", projects }
             };
         }
 

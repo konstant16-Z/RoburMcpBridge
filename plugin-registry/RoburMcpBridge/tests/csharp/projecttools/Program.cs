@@ -87,8 +87,14 @@ namespace ProjectToolsTests
             Test_H1_Sanitize_MultibyteString();
             Test_H2_IsInsideDirOrEqual();
             Test_M2_Sanitize_ReservedWithExtension();
+            Test_V042_NormalizeClientPath();
 
-            int total = 14;
+            // ТЗ v0.4.3
+            Test_V043_Sanitize_ReservedMultiDot();
+            Test_V043_Sanitize_BytesBudgetActual();
+            Test_V043_NormalizeClientPath_UNC();
+
+            int total = 22;
             Console.WriteLine();
             Console.WriteLine("PASSED: " + (total - _failures) + "/" + total + ", FAILED: " + _failures);
             return _failures == 0 ? 0 : 1;
@@ -224,16 +230,12 @@ namespace ProjectToolsTests
                 Console.WriteLine("FAIL  H-1: 40K кириллицы бросил исключение: " + ex.InnerException?.Message);
             }
 
-            bool truncated = (bool)stateType.GetField("Truncated").GetValue(state);
-            // Усечение по СИМВОЛАМ: 40000 символов < лимита 65536 — строка сохраняется
-            // целиком + маркер (байтовый лимит превышен, символьный нет)
-            bool shapeOk = result != null &&
-                result.EndsWith("[Truncated]", StringComparison.Ordinal) &&
-                result.Length == 40000 + "[Truncated]".Length;
-            Console.WriteLine((!threw && truncated && shapeOk ? "PASS  " : "FAIL  ") +
-                "H-1: 40K кириллицы -> усечение по символам, без исключения" +
+            // ТЗ v0.4.3 L-1/M-2: полные проверки перенесены в Test_V043_Sanitize_BytesBudgetActual;
+            // здесь — регрессия исходного краха: без исключения на много-байтовых строках.
+            Console.WriteLine((!threw && result != null && result.Length == 40000 ? "PASS  " : "FAIL  ") +
+                "H-1: 40K кириллицы — без исключения, данные полны" +
                 (threw ? "" : " :: len=" + result.Length));
-            if (threw || !truncated || !shapeOk) _failures++;
+            if (threw || result == null || result.Length != 40000) _failures++;
 
             // 40000 ASCII — s.Length == byteCount == 40000 < 65536 → без усечения
             object state2 = Activator.CreateInstance(stateType);
@@ -271,6 +273,92 @@ namespace ProjectToolsTests
             if (ok != cases) _failures += cases - ok;
         }
 
+        // ---- ТЗ v0.4.2 (регрессия live-находки): NormalizeClientPath ----
+        private static void Test_V042_NormalizeClientPath()
+        {
+            int ok = 0;
+            const int cases = 8;
+
+            // регрессия live-находки: удвоенные бэкслеши (из JSON) → одинарные
+            ok += ProjectArgs.NormalizeClientPath("C:\\\\Projects\\\\road1") == "C:\\Projects\\road1" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("C:\\\\Projects\\\\road1") == "C:\\Projects\\road1"
+                ? "PASS  " : "FAIL  ") + "N: 'C:\\\\Projects\\\\road1' -> 'C:\\Projects\\road1'");
+
+            // нормальный путь — без изменений
+            ok += ProjectArgs.NormalizeClientPath("C:\\Projects\\road1") == "C:\\Projects\\road1" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("C:\\Projects\\road1") == "C:\\Projects\\road1"
+                ? "PASS  " : "FAIL  ") + "N: нормальный путь без изменений");
+
+            // forward slashes → backslash
+            ok += ProjectArgs.NormalizeClientPath("C:/Projects/road1") == "C:\\Projects\\road1" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("C:/Projects/road1") == "C:\\Projects\\road1"
+                ? "PASS  " : "FAIL  ") + "N: 'C:/Projects/road1' -> 'C:\\Projects\\road1'");
+
+            // UNC с «перестаранием» (4 ведущих) → ровно два ведущих
+            ok += ProjectArgs.NormalizeClientPath("\\\\\\\\server\\\\share") == "\\\\server\\share" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("\\\\\\\\server\\\\share") == "\\\\server\\share"
+                ? "PASS  " : "FAIL  ") + "N: UNC '\\\\\\\\server\\\\share' -> '\\\\server\\share'");
+
+            // null / пустая — без изменений и без исключений
+            ok += ProjectArgs.NormalizeClientPath(null) == null ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath(null) == null ? "PASS  " : "FAIL  ") +
+                "N: null -> null");
+
+            ok += ProjectArgs.NormalizeClientPath("") == "" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("") == "" ? "PASS  " : "FAIL  ") +
+                "N: '' -> ''");
+
+            // граничные: без исключений
+            ok += ProjectArgs.NormalizeClientPath("C:") == "C:" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("C:") == "C:" ? "PASS  " : "FAIL  ") +
+                "N: 'C:' без изменений");
+
+            ok += ProjectArgs.NormalizeClientPath("C:\\\\a") == "C:\\a" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("C:\\\\a") == "C:\\a" ? "PASS  " : "FAIL  ") +
+                "N: 'C:\\\\a' -> 'C:\\a'");
+
+            if (ok != cases) _failures += cases - ok;
+        }
+
+        // ---- ТЗ v0.4.3 UNC edge: ведущие разделители (ТЗ §1) ----
+        private static void Test_V043_NormalizeClientPath_UNC()
+        {
+            int ok = 0;
+            const int cases = 6;
+
+            // \\server\\share (2 ведущих, раздвоенный разделитель) — без изменений
+            ok += ProjectArgs.NormalizeClientPath("\\\\server\\\\share") == "\\\\server\\share" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("\\\\server\\\\share") == "\\\\server\\share"
+                ? "PASS  " : "FAIL  ") + "UNC: 4 ведущих + раздвоенный -> 2 ведущих + одинарный");
+
+            // \\a\\b (2 ведущих) — без изменений
+            ok += ProjectArgs.NormalizeClientPath("\\a\\b") == "\\a\\b" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("\\a\\b") == "\\a\\b"
+                ? "PASS  " : "FAIL  ") + "UNC: 2 ведущих — без изменений");
+
+            // \\server (2 ведущих, без share) — без изменений
+            ok += ProjectArgs.NormalizeClientPath("\\server") == "\\server" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("\\server") == "\\server"
+                ? "PASS  " : "FAIL  ") + "UNC: 2 ведущих без share — без изменений");
+
+            // \\server (2 ведущих, без share) — без изменений
+            ok += ProjectArgs.NormalizeClientPath("\\\\server") == "\\\\server" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("\\\\server") == "\\\\server"
+                ? "PASS  " : "FAIL  ") + "UNC: 2 ведущих без share — без изменений");
+
+            // C:\a\\b (двойной mid-path) → C:\a\b
+            ok += ProjectArgs.NormalizeClientPath("C:\\a\\\\b") == "C:\\a\\b" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("C:\\a\\\\b") == "C:\\a\\b"
+                ? "PASS  " : "FAIL  ") + "UNC: двойной mid-path -> одинарный");
+
+            // C:\a\b (нормальный) — без изменений
+            ok += ProjectArgs.NormalizeClientPath("C:\\a\\b") == "C:\\a\\b" ? 1 : 0;
+            Console.WriteLine((ProjectArgs.NormalizeClientPath("C:\\a\\b") == "C:\\a\\b"
+                ? "PASS  " : "FAIL  ") + "UNC: нормальный путь — без изменений");
+
+            if (ok != cases) _failures += cases - ok;
+        }
+
         // ---- ТЗ v0.4.2 M-2: reserved с расширением (CON.txt → INVALID_ARGS) ----
         private static void Test_M2_Sanitize_ReservedWithExtension()
         {
@@ -292,6 +380,68 @@ namespace ProjectToolsTests
                 "M-2: 'CONSOLE' (не reserved) -> OK :: " + sn);
 
             if (ok != cases) _failures += cases - ok;
+        }
+
+        // ---- ТЗ v0.4.3 M-1: reserved с несколькими точками (base до первой точки) ----
+        private static void Test_V043_Sanitize_ReservedMultiDot()
+        {
+            int ok = 0;
+            const int cases = 4;
+
+            foreach (string name in new[] { "CON.tar.gz", "COM1.a.b" })
+            {
+                string err = ProjectArgs.SanitizeProjectName(name, BridgeConfig.MaxProjectNameLength, out _);
+                ok += err != null ? 1 : 0;
+                Console.WriteLine((err != null ? "PASS  " : "FAIL  ") +
+                    "M-1: '" + name + "' -> INVALID_ARGS");
+            }
+
+            foreach (string name in new[] { "CONSOLE.x", "COM10.tar" })
+            {
+                string err = ProjectArgs.SanitizeProjectName(name, BridgeConfig.MaxProjectNameLength, out _);
+                ok += err == null ? 1 : 0;
+                Console.WriteLine((err == null ? "PASS  " : "FAIL  ") +
+                    "M-1: '" + name + "' (не reserved) -> OK");
+            }
+
+            if (ok != cases) _failures += cases - ok;
+        }
+
+        // ---- ТЗ v0.4.3 M-2/L-1: кумулятивный бюджет — фактический вклад входа ----
+        private static void Test_V043_Sanitize_BytesBudgetActual()
+        {
+            var sanitize = typeof(BridgeServer).GetMethod(
+                "SanitizeObjectRecursive", BindingFlags.NonPublic | BindingFlags.Static);
+            var stateType = typeof(BridgeServer).GetNestedType("SanitizeState", BindingFlags.NonPublic);
+
+            // 1) 40K кириллицы: byteCount = 80000 > 65536, но s.Length (40000) <= лимита —
+            //    данные ПОЛНЫ, маркера и Truncated нет; Bytes = фактический byteCount (80000),
+            //    а не Math.Min (65536) — раньше недооценивался (ТЗ v0.4.3 M-2)
+            object state = Activator.CreateInstance(stateType);
+            object cyr = sanitize.Invoke(null, new[] {
+                (object)new string('Я', 40000), (object)0, state });
+            bool cyrTruncated = (bool)stateType.GetField("Truncated").GetValue(state);
+            long cyrBytes = Convert.ToInt64(stateType.GetField("Bytes").GetValue(state));
+            Console.WriteLine((!cyrTruncated && cyrBytes == 80000 && ((string)cyr).Length == 40000
+                ? "PASS  " : "FAIL  ") +
+                "M-2: 40K кириллицы — Bytes=80000 (фактический), без маркера" +
+                " :: Bytes=" + cyrBytes + ", truncated=" + cyrTruncated);
+            if (cyrTruncated || cyrBytes != 80000) _failures++;
+
+            // 2) 70000 ASCII: byteCount = 70000 > 65536 — реальная потеря данных:
+            //    усечение по символам + маркер + Bytes = 70000
+            object state2 = Activator.CreateInstance(stateType);
+            object asc = sanitize.Invoke(null, new[] {
+                (object)new string('a', 70000), (object)0, state2 });
+            bool ascTruncated = (bool)stateType.GetField("Truncated").GetValue(state2);
+            long ascBytes = Convert.ToInt64(stateType.GetField("Bytes").GetValue(state2));
+            string ascStr = asc as string;
+            Console.WriteLine((ascTruncated && ascStr != null &&
+                ascStr.EndsWith("[Truncated]", StringComparison.Ordinal) &&
+                ascBytes == 70000 ? "PASS  " : "FAIL  ") +
+                "M-2: 70K ASCII — маркер при реальном усечении, Bytes=70000" +
+                " :: Bytes=" + ascBytes + ", truncated=" + ascTruncated);
+            if (!ascTruncated || ascBytes != 70000) _failures++;
         }
 
         // ---- H1: неоднозначность по имени (ТЗ v0.4.0: FindModelByPathidOrName при

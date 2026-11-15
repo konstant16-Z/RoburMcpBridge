@@ -40,6 +40,17 @@ Low. Цель — закрыть их, не трогая протокол/тра
 ### BridgeConfig.cs
 - `BridgeVersion = "0.4.2"`.
 
+### Дополнительно (live-находка верификации): NormalizeClientPath
+
+Live-прогон v0.4.2 поймал: клиентские пути с удвоенными бэкслешами mid-path
+("C:\a\\b") роняют net48 `Path.GetFullPath` (ArgumentException →
+PLUGIN_EXECUTION_FAILED — в 11:51-прогоне это был первый сбой create).
+`ProjectArgs.NormalizeClientPath` схлопывает серии \ и / в один \ (UNC-префикс
+из двух ведущих сохраняется; «перестарание» \server\share → \server\share —
+edge case аудита закрыт заодно). Применён в create/open. C# unit: 8 кейсов
+(в составе Test_V042_NormalizeClientPath). Высокая находка аудита по литералу
+`'''` — артефакт копирования: на диске `''` (repr и байт-дамп подтверждены).
+
 ### Инфраструктура баннеров (по запросу пользователя)
 - `scripts/check_banners.py`: баннер каждого .cs (кроме tests/) обязан совпадать с
   `BridgeVersion` из BridgeConfig.cs.

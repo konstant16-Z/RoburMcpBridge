@@ -307,8 +307,9 @@ def main() -> int:
         check("M-1 (v0.4.2): backupPath = projectFolder + '.~backup'",
               pf != "" and (same.get("backupPath") or "") == pf + ".~backup",
               str(same.get("backupPath")))
-        check("L-5 (v0.4.2): в ответе create нет stale-полей",
-              "opened" not in same, str(sorted(same.keys()))[:120])
+        check("L-5 (v0.4.2): в ответе create нет полей activate_item",
+              "newlyOpened" not in same and "isOpen" not in same,
+              str(sorted(same.keys()))[:120])
 
     # --- ТЗ v0.4.2 L-8: два dwg в одной папке — окна активируются по отдельности
     dwg_folder = unwrap(call("bridge_project_create_folder", ["", "DWG-пара"]))

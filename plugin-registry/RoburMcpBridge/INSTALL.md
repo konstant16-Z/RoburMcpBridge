@@ -1,4 +1,4 @@
-# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.2)
+# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.3)
 
 ## Состав
 
@@ -35,6 +35,7 @@ Copy-Item obj\v038\RoburMcpBridge.dll, obj\v038\RoburMcpBridge.plugin -Destinati
    *v0.3.9, project_* tools* — команды меняют структуру проекта, добавлять осознанно:
    `bridge_project_get_active`, `bridge_project_list_models`, `bridge_project_activate_item`,
    `bridge_project_save`, `bridge_project_create_model`, `bridge_project_create_folder`.
+   *v0.4.3*: `bridge_project_close` — headless-закрытие с автосохранением (без диалога).
    `project_delete_item` (удаление элементов проекта) **не портирован** — destructive,
    в allowlist v0.3.9 не входит (ТЗ v0.3.9 §6).
    *Scope allowlist (v0.4.0 L8): ограничивает только pipe-клиента моста; выполнение
