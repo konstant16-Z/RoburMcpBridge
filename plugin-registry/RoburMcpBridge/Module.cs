@@ -767,9 +767,59 @@ namespace RoburMcpBridge
                 }
                 entry["hadChanges"] = hadChanges;
 
+                // Уровень МОДЕЛЕЙ — ПЕРВЫМ (ТЗ-порядок: модели, затем project.Save()).
+                // Project.Save() сохраняет только locked-write/local модели — произвольные
+                // изменённые модели при Close() получают SaveRequest-диалог (наблюдение
+                // пользователя: 2 запроса на сохранение). По умолчанию (v0.4.3) — сохранить
+                // каждую изменённую модель до закрытия. node.Save(false) — асинхронный
+                // IAsyncResult; завершение ожидаем через project.Save() ниже.
+                int savedModels = 0;
+                if (mp != null)
+                {
+                    try
+                    {
+                        foreach (IProjectModel node in ProjectArgs.GetRegistryModels(mp))
+                        {
+                            bool nodeModified = false;
+                            try
+                            {
+                                nodeModified = node.Modified;
+                            }
+                            catch
+                            {
+                            }
+
+                            if (!nodeModified)
+                            {
+                                continue;
+                            }
+
+                            try
+                            {
+                                node.Save(false);
+                                savedModels++;
+                                BridgeLog.Info("bridge_project_close: modified model saved: " +
+                                    (node.Uri != null ? node.Uri.AsAbsoluteUri : "?"));
+                            }
+                            catch (Exception ex)
+                            {
+                                // Сбой сохранения модели — SaveRequest-диалог при закрытии
+                                // неизбежен; журналируем и продолжаем
+                                BridgeLog.Warn("bridge_project_close: model save failed: " + ex.Message);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        BridgeLog.Warn("bridge_project_close: model walk failed: " + ex.Message);
+                    }
+                }
+                entry["savedModels"] = savedModels;
+
                 if (hadChanges)
                 {
-                    // По умолчанию — СОХРАНИТЬ (CanClose = !Modified || Save — без диалога)
+                    // ПОСЛЕДНИМ: project.Save() ставит Modified=false — Close()/SaveRequest
+                    // проходит молча (Модели уже сохранены выше)
                     try
                     {
                         mp.Save();

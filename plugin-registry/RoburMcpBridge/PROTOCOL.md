@@ -290,9 +290,12 @@
     диалога сохранения: для каждого с `Modified` сначала `Save()` (по умолчанию —
     сохранить; при сбое сохранения проект НЕ закрывается → `SAVE_FAILED` в его записи).
     Ответ: `{closed: <кол-во>, saved, failed, total, projects: [{alias, uri, hadChanges,
-    saved, closed, error?}]}`. После закрытия `get_active` → `opened:false`; повтор
-    → `PROJECT_NOT_OPENED`. Сбой Close() у отдельного проекта — `error` в его записи,
-    общий статус остаётся ok.
+    saved, closed, savedModels, error?}]}`. После закрытия `get_active` → `opened:false`;
+    повтор → `PROJECT_NOT_OPENED`. Сбой Close() у отдельного проекта — `error` в его записи,
+    общий статус остаётся ok. Сохранение двухуровневое: `Project.Save()` (проект +
+    locked-write/local модели), затем каждая изменённая модель проекта — `Save(false)`
+    (Project.Save() НЕ сохраняет произвольные изменённые модели — без этого шага Close()
+    открывает SaveRequest-диалоги по каждой грязной модели, наблюдение пользователя).
   * `bridge_project_create_model` — **не идемпотентен**: повтор после неизвестного
     исхода может создать дубль узла (mkitem не проверяет существование).
   * `bridge_project_create_folder` — идемпотентен по (parent, name): существующая папка

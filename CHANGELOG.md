@@ -10,8 +10,10 @@
 - **Новая команда/tool**: `bridge_project_close` / `robur_close_project` (Tools 13) — закрывает
   **ВСЕ открытые проекты** без участия человека (коррекция: create/open оставляют прежние
   открытыми — закрывался только активный, остальные висели). Для каждого с `Modified` —
-  сначала `Save()` (по умолчанию — сохранить, не discard), затем `Project.Close()`. Диалог
-  SaveRequest не открывается. Ответ `{closed, saved, failed, total, projects: [...]}`.
+  сначала `Save()`, затем каждая изменённая МОДЕЛЬ проекта — `Save(false)` (Project.Save()
+  не сохраняет произвольные изменённые модели — без этого шага Close() открывает
+  SaveRequest-диалоги по каждой грязной модели, наблюдение пользователя: 2 запроса).
+  Ответ `{closed, saved, failed, total, projects: [{..., savedModels}]}`.
 - Ответ: `{closed, saved, hadChanges}`; коды: `PROJECT_NOT_OPENED`, `SAVE_FAILED`
   (сбой сохранения — проект НЕ закрывается), `PROJECT_CLOSE_FAILED` (новый).
 - Live (edu 16.0.62.12): close с несохранёнными изменениями → saved=true; переоткрытие
