@@ -81,7 +81,12 @@ INSTRUCTIONS = (
     "synchronous robur_execute monopolizes the bridge — ping/job_status/list_commands wait until it "
     "finishes or times out; TIMED_OUT_RUNNING does NOT guarantee the command was cancelled, it may "
     "still be running — for non-idempotent commands (project create, create_model) do not rely on "
-    "the timeout as a cancel."
+    "the timeout as a cancel. Project folder convention (v0.4.1): a project lives in "
+    "<folder>/<name>/<name>.rbprojx — after a create timeout, look for <folder>/<sanitizedName>/ "
+    "and <folder>/<sanitizedName>/<sanitizedName>.rbprojx (sanitizedName is in the create response; "
+    "when nameChanged=true the folder/file carry sanitizedName, NOT the requested name). "
+    "PROJECT_FOLDER_CONFLICT means the subfolder exists and is not empty — do not retry into it; "
+    "PATH_TOO_LONG means the name/path must be shortened."
 )
 
 
@@ -281,7 +286,7 @@ def build_server(bridge: BridgeClient) -> MCPServer:
     ) -> dict[str, Any]:
         """Creates a new empty Robur project and opens it, without any dialog. The project is not shown as a template dialogue; an empty project is created.
 
-        The project is created inside a subfolder named after the project (<folder>/<name>/<name>.rbprojx) so project files do not mix with other projects. bridge_project_create takes 28-120 s. Synchronous mode (default) may exceed MCP client timeouts (Claude Desktop 60 s, Cursor 60 s). Prefer async_=True: returns {jobId, state=QUEUED} immediately; poll with robur_job_status every 1-3 s."""
+        The project is created inside a subfolder named after the project (<folder>/<name>/<name>.rbprojx) so project files do not mix with other projects; the response carries requestedName, sanitizedName (invalid filename characters replaced with '_'), nameChanged, projectFolder, folderExisted and the expected Robur backup path (backupPath) — use sanitizedName in paths when nameChanged=true. Errors: PROJECT_FOLDER_CONFLICT (subfolder exists and is not empty — e.g. an incomplete project after a timeout; do NOT retry into it), PATH_TOO_LONG. bridge_project_create takes 28-120 s. Synchronous mode (default) may exceed MCP client timeouts (Claude Desktop 60 s, Cursor 60 s). Prefer async_=True: returns {jobId, state=QUEUED} immediately; poll with robur_job_status every 1-3 s."""
         cleaned = (name or "").strip()
         if not cleaned:
             raise ToolError("'name' must be a non-empty string.")
@@ -353,7 +358,8 @@ def build_server(bridge: BridgeClient) -> MCPServer:
             ),
         ],
     ) -> dict[str, Any]:
-        """Makes a project tree item current. Plan models (road/rail/dtm): opens the item and switches the plan-window layer (planLayerActivated=true) so model-specific tools see it. Drawings and other document models: their editor window is brought to front (editorWindowActivated=true) — headless plan-layer activation does not apply to them. Changes the active context."""
+        """Makes a project tree item current. Plan models (road/rail/dtm): opens the item and switches the plan-window layer (planLayerActivated=true) so model-specific tools see it. Drawings and other document models: their editor window is brought to front (editorWindowActivated=true) — headless plan-layer activation does not apply to them. Changes the active context. Response fields: newlyOpened — the item was opened by this call; isOpen — the item is open now (after activation)."""
+
         target = (pathid_or_name or "").strip()
         if not target:
             raise ToolError("'pathid_or_name' must be a non-empty string.")

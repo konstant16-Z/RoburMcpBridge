@@ -1,4 +1,4 @@
-# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.0)
+# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.2)
 
 ## Состав
 
@@ -242,10 +242,10 @@ HKCU\Software\Topomatic\<вариант>\16.0\Environment   (REG_SZ: Drives)
 | **kill → перезапуск → мост не стартует** | вручную удалить свой кэш (команда из раздела «Миграция с версий до v0.3.2»), перезапустить; с v0.3.2 стейл-кэш невозможен по построению — если воспроизвелось, собрать доказательства (bridge.log + `ROBUR_MCP_TRACE=1`) и заводить баг |
 | Клиент не находит Robur | `instances\<pid>.json` существует? pid жив? `bridge_status` |
 | `NOT_ALLOWED` | allowlist.txt существует и содержит UID? |
-| **`job_status` показывает `state=RUNNING` более 120 с на `bridge_project_create`** | известное ограничение Robur edu — окно ленты Form2. Проект мог быть создан, но это необходимо проверить: файл `<name>.rbprojx` в `defaultProjectDirectory` (из `bridge_env`), затем доступность проекта в Robur. Не повторять команду автоматически. См. PROTOCOL.md, «Зависание в UI» |
+| **`job_status` показывает `state=RUNNING` более 120 с на `bridge_project_create`** | известное ограничение Robur edu — окно ленты Form2. Проект мог быть создан, но это необходимо проверить: файл `<defaultProjectDirectory>/<sanitizedName>/<sanitizedName>.rbprojx` (v0.4.1 — конвенция подпапки; `sanitizedName` — из ответа create, `defaultProjectDirectory` и `projectFolderConvention` — из `bridge_env`), затем доступность проекта в Robur. Не повторять команду автоматически — повтор при непустой подпапке вернёт `PROJECT_FOLDER_CONFLICT`. См. PROTOCOL.md, «Зависание в UI» |
 | **`job_status` показывает `state=QUEUED` более 60 с** | UI-поток занят (модальный диалог, sync execute или предыдущая async-задача). Продолжать опрос, не повторять команду. Если более 300 с — проверить UI и возможную блокировку Robur. См. PROTOCOL.md, «Зависание в UI» |
 | `COMMAND_NOT_FOUND` при execute, но UID не в `list_commands` | норма: list_commands показывает только команды плагинов; host-команды (updategui, clearcache, …) в список не входят, но исполняются через execute, если в allowlist (PROTOCOL.md, «Scope list_commands») |
-| `create` висит и завершается `TIMED_OUT_RUNNING` | известное ограничение Robur edu (см. PROTOCOL.md): CreateProject не возвращается, пока живо окно ленты (Form2); проект создан — НЕ повторять команду, проверьте файл проекта |
+| `create` висит и завершается `TIMED_OUT_RUNNING` | известное ограничение Robur edu (см. PROTOCOL.md): CreateProject не возвращается, пока живо окно ленты (Form2); проект создан — НЕ повторять команду, проверьте `<defaultProjectDirectory>/<sanitizedName>/` (v0.4.1) |
 | `RESULT_SERIALIZATION_FAILED` | норма для сложных CAD-объектов; используйте команды, возвращающие простые значения |
 | Два Robur | клиент: `--pid`, иначе `BridgeAmbiguous` со списком pid |
 

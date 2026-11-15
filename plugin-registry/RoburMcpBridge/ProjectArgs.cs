@@ -1,4 +1,4 @@
-// RoburMcpBridge — ProjectArgs (v0.4.0; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
+// RoburMcpBridge — ProjectArgs (v0.4.2; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
 // ModelProject.GetModelIds(), ТЗ v0.4.0: GetChilds контейнеров наполняется лениво из SoftReferences
 // и у свежесозданных/незагруженных папок пуст — наблюдение приёмки v0.3.9 и отчёт 31)
 using System;
@@ -39,8 +39,8 @@ namespace RoburMcpBridge
         }
 
         /// <summary>
-        /// Контейнмент файла внутри каталога (OrdinalIgnoreCase, с разделителем-хвостом —
-        /// «C:\Dir\evil» не совпадает с «C:\Dir-evil\»). ТЗ v0.4.0 H2.
+        /// Контейнмент файла ВНУТРИ каталога (строго: равенство не проходит —
+        /// «C:\Dir\evil» не совпадает с «C:\Dir-evil\»). ТЗ v0.4.1 H2.
         /// </summary>
         public static bool IsInsideDir(string fullPath, string dirPath)
         {
@@ -60,6 +60,157 @@ namespace RoburMcpBridge
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Контейнмент «внутри или равен» (ТЗ v0.4.2 H-2): для сценария 3.6, где folder
+        /// уже оканчивается на имя проекта — fullFolder == targetDirAbs легален.
+        /// </summary>
+        public static bool IsInsideDirOrEqual(string fullPath, string dirPath)
+        {
+            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(dirPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                string full = Path.GetFullPath(fullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string dir = Path.GetFullPath(dirPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.IsNullOrEmpty(dir)) return false;
+                if (string.Equals(full, dir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                return full.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static readonly HashSet<string> ReservedWindowsNames =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "CON", "PRN", "AUX", "NUL",
+                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+            };
+
+        /// <summary>
+        /// Нормализация клиентского пути (v0.4.2, live-находка): схлопывает серии
+        /// бэкслешей mid-path — .NET Framework Path.GetFullPath на net48 бросает
+        /// ArgumentException «Путь содержит недопустимые знаки» для "C:\a\\b",
+        /// тогда как клиент (агент) часто присылает удвоенные бэкслеши из JSON.
+        /// UNC-префикс ("\\server\share") сохраняется.
+        /// </summary>
+        public static string NormalizeClientPath(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return path;
+            }
+
+            bool unc = path.StartsWith(@"\\", StringComparison.Ordinal);
+            string head = unc ? @"\\" : string.Empty;
+            string body = unc ? path.Substring(2) : path;
+
+            var parts = new List<string>();
+            int i = 0;
+            while (i < body.Length)
+            {
+                char ch = body[i];
+                if (ch == '\' || ch == '/')
+                {
+                    parts.Add("\\");
+                    while (i < body.Length && (body[i] == '\' || body[i] == '/'))
+                    {
+                        i++;
+                    }
+                }
+                else
+                {
+                    parts.Add(ch.ToString());
+                    i++;
+                }
+            }
+
+            string result = head + string.Concat(parts);
+            return unc ? result : result.TrimStart('\');
+        }
+
+        /// <summary>
+        /// Санитизация имени проекта (ТЗ v0.4.1 H-4). Возвращает null при успехе
+        /// (sanitizedName заполнен) или текст ошибки INVALID_ARGS:
+        /// 1) сегменты "." / ".." — INVALID_ARGS (Path.Combine выйдет за папку);
+        /// 2) \ / : * ? " &lt; &gt; | → «_» (nameChanged);
+        /// 3) хвостовые "." и пробелы → «_» (Windows отбрасывает → коллизия);
+        /// 4) зарезервированные имена Windows — INVALID_ARGS;
+        /// 5) пустое после санитизации — INVALID_ARGS;
+        /// 6) длина &gt; maxNameLength — INVALID_ARGS.
+        /// </summary>
+        public static string SanitizeProjectName(string name, int maxNameLength, out string sanitizedName)
+        {
+            sanitizedName = null;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return "name is required";
+            }
+
+            string clean = name.Trim();
+
+            // 1) сегменты "." / ".." — до замены символов
+            string[] segments = clean.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string segment in segments)
+            {
+                if (segment == "." || segment == "..")
+                {
+                    return "name contains '.' or '..' path segments: " + name;
+                }
+            }
+
+            // 2) символы, недопустимые в имени каталога/файла Windows
+            string invalid = new string(Path.GetInvalidFileNameChars());
+            foreach (char ch in invalid)
+            {
+                clean = clean.Replace(ch, '_');
+            }
+
+            // 3) хвостовые "." и пробелы — Windows их отбрасывает (коллизия) → заменяем
+            //    каждый на «_» в конец (ТЗ v0.4.1 H-4)
+            int keepEnd = clean.Length;
+            while (keepEnd > 0 && (clean[keepEnd - 1] == '.' || clean[keepEnd - 1] == ' '))
+            {
+                keepEnd--;
+            }
+
+            if (keepEnd < clean.Length)
+            {
+                clean = clean.Substring(0, keepEnd) + new string('_', clean.Length - keepEnd);
+            }
+
+            if (clean.Length == 0 || clean.Trim('_', ' ').Length == 0)
+            {
+                return "name is empty after sanitization: " + name;
+            }
+
+            // 4) зарезервированные имена Windows — по базовому имени БЕЗ расширения:
+            //    «CON.txt» Windows резолвит в устройство так же, как «CON» (ТЗ v0.4.2 M-2)
+            if (ReservedWindowsNames.Contains(clean) ||
+                ReservedWindowsNames.Contains(Path.GetFileNameWithoutExtension(clean)))
+            {
+                return "name is a reserved Windows device name: " + clean;
+            }
+
+            // 6) длина
+            if (clean.Length > maxNameLength)
+            {
+                return "name is too long (" + clean.Length + " > " + maxNameLength + "): " + clean;
+            }
+
+            sanitizedName = clean;
+            return null;
         }
 
         /// <summary>
@@ -97,6 +248,17 @@ namespace RoburMcpBridge
             bool hasPath = template.IndexOf('\\') >= 0 || template.IndexOf('/') >= 0 ||
                 Path.IsPathRooted(template) ||
                 template.IndexOf("..", StringComparison.Ordinal) >= 0;
+
+            // ТЗ v0.4.1 L-2: относительный путь с разделителями (например sub/Road.zip)
+            // резолвится от InstalledTemplatePath, а не от cwd процесса.
+            if (hasPath && !Path.IsPathRooted(template) && !string.IsNullOrEmpty(folder))
+            {
+                string fromFolder = Path.Combine(folder, template);
+                if (File.Exists(fromFolder))
+                {
+                    return Path.GetFullPath(fromFolder);
+                }
+            }
 
             if (!hasPath)
             {
@@ -254,8 +416,10 @@ namespace RoburMcpBridge
         /// <summary>
         /// База для дочерних узлов parent (строка URI без хвостового «/»): у корневой
         /// модели Uri — ФАЙЛ проекта (rbprojx), дети лежат в её DirectoryUri; у узлов-папок
-        /// Uri — каталог, дети лежат в нём. Принадлежность проверяется префиксом
-        /// baseDirAbs + "/" (см. BelongsToDir) — DirectoryUri у ленивых узлов ненадёжен.
+        /// Uri — каталог, дети лежат в нём. ПРИНАДЛЕЖНОСТЬ — только ПРЯМЫЕ дети
+        /// (BelongsToDirDirect, ТЗ v0.4.1 H-1): у корня DirectoryUri матчит и вложенных
+        /// («…/Projects/Модели/ЦММ/Eg.sfcx» начинается с «…/Projects/») — без Direct-проверки
+        /// M1 в корне возвращал вложенную папку как existing, а orphan-diff снимал всё дерево.
         /// </summary>
         public static string GetChildBaseDir(ModelProject project, IProjectModel parent)
         {
@@ -275,8 +439,8 @@ namespace RoburMcpBridge
         }
 
         /// <summary>
-        /// Принадлежность узла каталогу: uri начинается с baseDirAbs + "/" (OrdinalIgnoreCase;
-        /// «…/MCP-005121-b/…» не проходит префикс «…/MCP-005121/»).
+        /// Принадлежность узла каталогу (любой глубины): uri начинается с baseDirAbs + "/"
+        /// (OrdinalIgnoreCase; «…/MCP-005121-b/…» не проходит префикс «…/MCP-005121/»).
         /// </summary>
         private static bool BelongsToDir(IProjectModel node, string baseDirAbs)
         {
@@ -290,6 +454,30 @@ namespace RoburMcpBridge
                 string uri = node.Uri.AsAbsoluteUri;
                 return !string.IsNullOrEmpty(uri) &&
                     uri.StartsWith(baseDirAbs + "/", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// ПРЯМОЙ ребёнок каталога (ТЗ v0.4.1 H-1): uri внутри baseDirAbs и остаток пути
+        /// не содержит разделителей («Модели» — да, «Модели/ЦММ/Eg.sfcx» — нет).
+        /// Для корня базой служит DirectoryUri проекта — без Direct-проверки матчились
+        /// все узлы дерева на любом уровне.
+        /// </summary>
+        public static bool BelongsToDirDirect(IProjectModel node, string baseDirAbs)
+        {
+            if (!BelongsToDir(node, baseDirAbs))
+            {
+                return false;
+            }
+
+            try
+            {
+                string rest = node.Uri.AsAbsoluteUri.Substring(baseDirAbs.Length + 1);
+                return rest.IndexOf('/') < 0 && rest.IndexOf('\\') < 0;
             }
             catch
             {
@@ -312,6 +500,7 @@ namespace RoburMcpBridge
             try
             {
                 string rel = node.Uri.GetRelativeUri(projectDir).AsAbsoluteUri;
+                rel = rel.TrimEnd('/');   // ТЗ v0.4.1 L-1: папки с хвостовым "/" давали хвостовое ":"
                 if (string.IsNullOrEmpty(rel))
                 {
                     return null;
@@ -443,7 +632,7 @@ namespace RoburMcpBridge
                 {
                     foreach (IProjectModel m in registryModels)
                     {
-                        if (BelongsToDir(m, baseDirAbs))
+                        if (BelongsToDirDirect(m, baseDirAbs))
                         {
                             count++;
                         }
@@ -598,7 +787,7 @@ namespace RoburMcpBridge
 
             foreach (IProjectModel child in models)
             {
-                if (!BelongsToDir(child, baseDirAbs))
+                if (!BelongsToDirDirect(child, baseDirAbs))
                 {
                     continue;
                 }
@@ -644,7 +833,7 @@ namespace RoburMcpBridge
 
             foreach (IProjectModel child in models)
             {
-                if (BelongsToDir(child, baseDirAbs))
+                if (BelongsToDirDirect(child, baseDirAbs))
                 {
                     try
                     {
@@ -674,7 +863,7 @@ namespace RoburMcpBridge
             HashSet<string> before = new HashSet<string>(beforeUris, StringComparer.OrdinalIgnoreCase);
             foreach (IProjectModel child in modelsAfter)
             {
-                if (!BelongsToDir(child, baseDirAbs))
+                if (!BelongsToDirDirect(child, baseDirAbs))
                 {
                     continue;
                 }

@@ -1,4 +1,4 @@
-// RoburMcpBridge — Module.cs (v0.3.9; project_* tools по ТЗ_039)
+// RoburMcpBridge — Module.cs (v0.4.2; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -87,6 +87,9 @@ namespace RoburMcpBridge
             return new Dictionary<string, object>
             {
                 { "status", "ok" },
+                // ТЗ v0.4.1 M-4: конвенция подпапки проекта (коррекция 3.6)
+                { "projectFolderConvention", "<folder>/<name>/<name>.rbprojx" },
+                { "projectNameSanitized", true },
                 { "defaultProjectDirectory", host.DefaultProjectDirectory },
                 { "userDocumentsDirectory", host.UserDocumentsDirectory },
                 { "installedTemplatePath", host.InstalledTemplatePath },
@@ -124,7 +127,7 @@ namespace RoburMcpBridge
             string fullPath;
             try
             {
-                fullPath = Path.GetFullPath(path);
+                fullPath = Path.GetFullPath(ProjectArgs.NormalizeClientPath(path));
             }
             catch (Exception ex)
             {
@@ -202,14 +205,17 @@ namespace RoburMcpBridge
                 return ProjectArgs.ProjectError("INVALID_ARGS", "name is required");
             }
 
-            // Коррекция (пользователь, v0.4.0): имя становится и подпапкой проекта — файлы
-            // проекта не должны валяться в общем каталоге вперемешку с другими проектами.
-            // Недопустимые для имени каталога символы заменяем на «_».
-            string cleanName = name.Trim();
-            foreach (char ch in Path.GetInvalidFileNameChars())
+            // ТЗ v0.4.1 H-4: санитизация имени проекта (имя = и подпапка, и файл проекта).
+            // Сегменты "."/".." и зарезервированные имена Windows → INVALID_ARGS; недопустимые
+            // символы → «_»; хвостовые точки/пробелы → «_» (Windows отбрасывает → коллизия).
+            string sanitizedName;
+            string sanitizeError = ProjectArgs.SanitizeProjectName(
+                name, BridgeConfig.MaxProjectNameLength, out sanitizedName);
+            if (sanitizeError != null)
             {
-                cleanName = cleanName.Replace(ch, '_');
+                return ProjectArgs.ProjectError("INVALID_ARGS", sanitizeError);
             }
+            bool nameChanged = !string.Equals(sanitizedName, name.Trim(), StringComparison.Ordinal);
 
             IApplicationHost host = ApplicationHost.Current;
             if (host == null)
@@ -246,16 +252,51 @@ namespace RoburMcpBridge
                 return ProjectArgs.ProjectError("PROJECT_NOT_FOUND", "project template not found: " + templatePath);
             }
 
-            string fullFolder = Path.GetFullPath(ProjectArgs.ToFilePath(folder));
-
-            // Коррекция (пользователь, v0.4.0): проект создаётся в ПОДПАПКЕ с именем проекта —
-            // <folder>/<name>/<name>.rbprojx — чтобы файлы проектов не смешивались в общем
-            // каталоге. Если пользователь уже указал папку, оканчивающуюся на имя проекта,
-            // дублирования нет. Внутри подпапку создаёт CreateDirectory ниже.
-            string fullFolderTail = fullFolder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (!string.Equals(Path.GetFileName(fullFolderTail), cleanName, StringComparison.OrdinalIgnoreCase))
+            // ТЗ v0.4.2 (live-находка): клиент может прислать удвоенные бэкслеши —
+            // net48 Path.GetFullPath на них бросает ArgumentException. Нормализуем и
+            // оборачиваем: входная ошибка → INVALID_ARGS, не PLUGIN_EXECUTION_FAILED.
+            string folderPath = ProjectArgs.NormalizeClientPath(ProjectArgs.ToFilePath(folder));
+            string fullFolder;
+            try
             {
-                fullFolder = Path.Combine(fullFolder, cleanName);
+                fullFolder = Path.GetFullPath(folderPath);
+            }
+            catch (Exception ex)
+            {
+                return ProjectArgs.ProjectError(
+                    "INVALID_ARGS", "invalid folder path: " + folderPath + " (" + ex.Message + ")");
+            }
+            string targetDirAbs = fullFolder;   // база containment (ТЗ v0.4.1 H-4)
+
+            // Коррекция 3.6 (пользователь, v0.4.0) + ТЗ v0.4.1: проект создаётся в ПОДПАПКЕ
+            // с (санитизированным) именем проекта — <folder>/<name>/<name>.rbprojx — чтобы
+            // файлы проектов не смешивались в общем каталоге. Если пользователь уже указал
+            // папку, оканчивающуюся на имя проекта, — дубля нет.
+            string fullFolderTail = fullFolder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(Path.GetFileName(fullFolderTail), sanitizedName, StringComparison.OrdinalIgnoreCase))
+            {
+                fullFolder = Path.Combine(fullFolder, sanitizedName);
+            }
+
+            // ТЗ v0.4.1 H-4 + v0.4.2 H-2: containment — <folder>/<sanitizedName> внутри
+            // <folder> ИЛИ равен ему (сценарий 3.6: folder уже оканчивается на имя проекта;
+            // строгий IsInsideDir ломал этот случай — равенство легально).
+            if (!ProjectArgs.IsInsideDirOrEqual(fullFolder, targetDirAbs))
+            {
+                return ProjectArgs.ProjectError(
+                    "INVALID_ARGS",
+                    "project folder escapes the target directory: " + fullFolder);
+            }
+
+            // ТЗ v0.4.1 H-5: net48 — long path не гарантирован; проверяем путь до .rbprojx
+            // (запас на config/, Модели/ и ~backup неявно входит в лимит 200).
+            string projectFilePath = Path.Combine(fullFolder, sanitizedName + ".rbprojx");
+            if (projectFilePath.Length > BridgeConfig.MaxProjectPathLength)
+            {
+                return ProjectArgs.ProjectError(
+                    "PATH_TOO_LONG",
+                    "project path is too long (" + projectFilePath.Length + " > " +
+                    BridgeConfig.MaxProjectPathLength + "): " + projectFilePath);
             }
 
             // v0.3.5 (п.6): папка вне доверенных хранилищ → reject сразу, без ожидания и
@@ -283,22 +324,48 @@ namespace RoburMcpBridge
                     " — use the default project directory or add the folder as a storage (Сервис → Настройка → Файлы)");
             }
 
-            if (!Directory.Exists(fullFolder))
+            // ТЗ v0.4.1 M-8: существующая НЕПУСТАЯ подпапка → PROJECT_FOLDER_CONFLICT
+            // (CreateProject создал бы проект внутри с мусором; повтор после
+            // TIMED_OUT_RUNNING не затирает неполный проект). Пустая существующая — ок.
+            bool folderExisted = Directory.Exists(fullFolder);
+            if (folderExisted && Directory.GetFileSystemEntries(fullFolder).Length > 0)
+            {
+                return ProjectArgs.ProjectError(
+                    "PROJECT_FOLDER_CONFLICT",
+                    "project folder exists and is not empty: " + fullFolder +
+                    " — choose another name or clean the folder (incomplete project after a timeout?)");
+            }
+
+            if (!folderExisted)
             {
                 Directory.CreateDirectory(fullFolder);
             }
 
             Stopwatch watch = Stopwatch.StartNew();
-            Project project = host.CreateProject(templatePath, cleanName, locationUri, alias, false);
+            Project project = host.CreateProject(templatePath, sanitizedName, locationUri, alias, false);
             watch.Stop();
             BridgeLog.Info("bridge_project_create: CreateProject took " + watch.ElapsedMilliseconds + " ms");
             if (project == null)
             {
                 // ТЗ v0.4.0 M4: null от CreateProject — не «ok, opened:false», а точный код.
                 return ProjectArgs.ProjectError(
-                    "PROJECT_CREATE_FAILED", "CreateProject returned null for: " + cleanName);
+                    "PROJECT_CREATE_FAILED", "CreateProject returned null for: " + sanitizedName);
             }
-            return ProjectArgs.Describe(project);
+
+            // ТЗ v0.4.1 M-5: прозрачный ответ create (3.6) — конвенция подпапки, санитизация,
+            // ожидаемый путь бэкапа Robur (<папка проекта>.~backup рядом с ней).
+            Dictionary<string, object> result = ProjectArgs.Describe(project);
+            result["requestedName"] = name.Trim();
+            result["sanitizedName"] = sanitizedName;
+            result["nameChanged"] = nameChanged;
+            result["projectFolder"] = fullFolder;
+            result["folderExisted"] = folderExisted;
+            // ТЗ v0.4.2 M-1: бэкап — сиблинг ФАКТИЧЕСКОЙ папки проекта (fullFolder),
+            // а не fullFolderTail (без подпапки — путь выходил на уровень выше)
+            result["backupPath"] = Path.Combine(
+                Path.GetDirectoryName(fullFolder) ?? string.Empty,
+                Path.GetFileName(fullFolder) + ".~backup");
+            return result;
         }
 
         // ---- v0.3.9: project_* tools — структура открытого проекта (ТЗ_039 §2) ----
@@ -510,13 +577,13 @@ namespace RoburMcpBridge
             // репо konstant16-Z/robur-mcp): у план-моделей и у документных (чертежей) она РАЗНАЯ.
             // 1) Прямое открытие, если модель ещё не открыта — создаёт окно редактора
             //    (Execute("open") для чертежей возвращает null — потому не используется).
-            bool opened = false;
+            bool newlyOpened = false;
             try
             {
                 if (!project.IsModelOpened(node))
                 {
                     project.OpenModel(node);
-                    opened = true;
+                    newlyOpened = true;
                 }
             }
             catch (Exception ex)
@@ -572,12 +639,25 @@ namespace RoburMcpBridge
             bool activated = planLayerActivated || editorWindowActivated;
             string via = planLayerActivated ? "plan-layer" : (editorWindowActivated ? "editor-window" : "opened");
 
+            // ТЗ v0.4.2 L-5: newlyOpened — «открыли сейчас»; isOpen — фактическое состояние
+            // после активации (проверка по IsModelOpened).
+            bool isOpen = false;
+            try
+            {
+                isOpen = project.IsModelOpened(node);
+            }
+            catch
+            {
+                isOpen = newlyOpened;
+            }
+
             return new Dictionary<string, object>
             {
                 { "status", "ok" },
                 { "activated", activated },
                 { "via", via },
-                { "opened", opened },
+                { "newlyOpened", newlyOpened },
+                { "isOpen", isOpen },
                 { "planLayerActivated", planLayerActivated },
                 { "editorWindowActivated", editorWindowActivated },
                 { "model", model }
@@ -747,6 +827,21 @@ namespace RoburMcpBridge
             string folderBaseDir = ProjectArgs.GetChildBaseDir(project, folder);
             List<string> childrenBefore = ProjectArgs.SnapshotChildUris(registryBefore, folderBaseDir);
 
+            // ТЗ v0.4.1 M-11: гонка с UI-Undo — BeginUpdate при выполняющемся действии
+            // бросает InvalidOperationException → точный код UI_BUSY вместо
+            // PLUGIN_EXECUTION_FAILED от обёртки Robur.
+            try
+            {
+                if (project.TransactionManager.ActionIsExecuting)
+                {
+                    return ProjectArgs.ProjectError(
+                        "UI_BUSY", "transaction manager is executing an action — retry shortly");
+                }
+            }
+            catch
+            {
+            }
+
             // ТЗ v0.4.0 M6: began-флаг — EndUpdate только после успешного BeginUpdate.
             bool began = false;
             IProjectModel created = null;
@@ -821,7 +916,16 @@ namespace RoburMcpBridge
             {
                 if (began)
                 {
-                    project.TransactionManager.EndUpdate();
+                    // ТЗ v0.4.1 M-2: EndUpdate может бросить (ActionIsExecuting) и замаскировать
+                    // исходное исключение/оставить транзакцию открытой — глотаем с журналом.
+                    try
+                    {
+                        project.TransactionManager.EndUpdate();
+                    }
+                    catch (Exception ex)
+                    {
+                        BridgeLog.Warn("EndUpdate failed: " + ex.Message);
+                    }
                 }
             }
         }
@@ -915,6 +1019,19 @@ namespace RoburMcpBridge
             bool existing = existingNode != null;
             List<string> childrenBefore = ProjectArgs.SnapshotChildUris(registryBefore, parentBaseDir);
 
+            // ТЗ v0.4.1 M-11: как в create_model — UI_BUSY при выполняющемся действии.
+            try
+            {
+                if (project.TransactionManager.ActionIsExecuting)
+                {
+                    return ProjectArgs.ProjectError(
+                        "UI_BUSY", "transaction manager is executing an action — retry shortly");
+                }
+            }
+            catch
+            {
+            }
+
             // ТЗ v0.4.0 M6: began-флаг — EndUpdate только после успешного BeginUpdate.
             bool began = false;
             try
@@ -927,6 +1044,24 @@ namespace RoburMcpBridge
                 {
                     return ProjectArgs.ProjectError(
                         "MODEL_CREATE_FAILED", "folder was not created (name: " + name + ")");
+                }
+
+                // ТЗ v0.4.1 M-3: пост-проверка типа — item exists but is not a folder
+                // (страховка поверх pre-check FindChildByName).
+                string createdFolderType = null;
+                try
+                {
+                    createdFolderType = folder.ModelType;
+                }
+                catch
+                {
+                }
+
+                if (!"folder".Equals(createdFolderType, StringComparison.OrdinalIgnoreCase))
+                {
+                    return ProjectArgs.ProjectError(
+                        "INVALID_ARGS",
+                        "item exists but is not a folder: " + name + " (modelType=" + createdFolderType + ")");
                 }
 
                 List<IProjectModel> registryAfter = ProjectArgs.GetRegistryModels(project);
@@ -955,7 +1090,16 @@ namespace RoburMcpBridge
             {
                 if (began)
                 {
-                    project.TransactionManager.EndUpdate();
+                    // ТЗ v0.4.1 M-2: EndUpdate может бросить (ActionIsExecuting) и замаскировать
+                    // исходное исключение/оставить транзакцию открытой — глотаем с журналом.
+                    try
+                    {
+                        project.TransactionManager.EndUpdate();
+                    }
+                    catch (Exception ex)
+                    {
+                        BridgeLog.Warn("EndUpdate failed: " + ex.Message);
+                    }
                 }
             }
         }

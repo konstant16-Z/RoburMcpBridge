@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeConfig (v0.4.0; аудит v0.3.9 по ТЗ v0.4.0)
+// RoburMcpBridge — BridgeConfig (v0.4.2; аудиты по ТЗ v0.4.1/0.4.2)
 using System.Diagnostics;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -10,13 +10,23 @@ namespace RoburMcpBridge
     internal static class BridgeConfig
     {
         public static readonly string PipeName = "Topomatic.RoburMcpBridge." + Process.GetCurrentProcess().Id + ".v1";
-        public const string BridgeVersion = "0.4.0";
+        public const string BridgeVersion = "0.4.2";
         public const int ProtocolVersion = 1;
         public const int MaxMessageBytes = 1024 * 1024;
         public const int MaxArgs = 64;
         // ТЗ v0.4.0 H4.2: предел длины одной строки в санитайзере — защита от
         // гигантских строк в ответе (потеря данных / INTERNAL_ERROR на сериализации).
         public const int MaxStringLength = 64 * 1024;
+        // ТЗ v0.4.1 M-1: кумулятивный бюджет санитайзера (UTF-8 байты строк) —
+        // 5000 строк × 64 KiB иначе дают ~320 MB и падение на сериализации.
+        public const int MaxSerializedBytes = 512 * 1024;
+        // ТЗ v0.4.1 H-4/M-7: ограничители имени и пути проекта (net48, long path
+        // не гарантирован; запас на config/, Модели/ и ~backup).
+        public const int MaxProjectNameLength = 100;
+        public const int MaxProjectPathLength = 200;
+        // ТЗ v0.4.1 H-пред: таймаут ожидания клиента на пайпе — по таймауту цикл
+        // ServerLoopAsync итерирует и повторяет публикацию реестра (H3 v0.4.0).
+        public const int WaitForConnectionTimeoutMs = 30000;
         public const int MaxListedCommands = 20000;
         public const int ExecuteTimeoutMs = 60000;
         public const int MaxExecuteTimeoutMs = 300000;

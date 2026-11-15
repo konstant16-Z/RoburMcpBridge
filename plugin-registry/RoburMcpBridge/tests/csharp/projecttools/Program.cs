@@ -67,7 +67,7 @@ namespace ProjectToolsTests
 
         public static int Main()
         {
-            Console.WriteLine("=== ProjectTools unit tests (ТЗ v0.4.0 §7) ===\n");
+            Console.WriteLine("=== ProjectTools unit tests (ТЗ v0.4.0 §7 + ТЗ v0.4.1 §7) ===\n");
 
             Test_H1_FindByName_AmbiguousReturnsNull();
             Test_H1_FindByName_SingleMatchReturnsNode();
@@ -78,9 +78,220 @@ namespace ProjectToolsTests
             Test_H4_Sanitize_DictionaryOffByOne();
             Test_L3_ErrorTypeForCode_NewCodes();
 
+            // ТЗ v0.4.1
+            Test_H4_SanitizeProjectName();
+            Test_H1_BelongsToDirDirect();
+            Test_M1_Sanitize_StringBytesBudget();
+
+            // ТЗ v0.4.2
+            Test_H1_Sanitize_MultibyteString();
+            Test_H2_IsInsideDirOrEqual();
+            Test_M2_Sanitize_ReservedWithExtension();
+
+            int total = 14;
             Console.WriteLine();
-            Console.WriteLine("PASSED: " + (8 - _failures) + "/8, FAILED: " + _failures);
+            Console.WriteLine("PASSED: " + (total - _failures) + "/" + total + ", FAILED: " + _failures);
             return _failures == 0 ? 0 : 1;
+        }
+
+        // ---- ТЗ v0.4.1 H-4: SanitizeProjectName ----
+        private static void Test_H4_SanitizeProjectName()
+        {
+            int ok = 0;
+            const int cases = 9;
+
+            string err1 = ProjectArgs.SanitizeProjectName("..", BridgeConfig.MaxProjectNameLength, out _);
+            ok += err1 != null ? 1 : 0;
+            Console.WriteLine((err1 != null ? "PASS  " : "FAIL  ") + "H-4: '..' -> INVALID_ARGS :: " + (err1 ?? "null"));
+
+            string err2 = ProjectArgs.SanitizeProjectName("a..b/..", BridgeConfig.MaxProjectNameLength, out _);
+            ok += err2 != null ? 1 : 0;
+            Console.WriteLine((err2 != null ? "PASS  " : "FAIL  ") + "H-4: сегмент '..' -> INVALID_ARGS");
+
+            string err3 = ProjectArgs.SanitizeProjectName("CON", BridgeConfig.MaxProjectNameLength, out _);
+            ok += err3 != null ? 1 : 0;
+            Console.WriteLine((err3 != null ? "PASS  " : "FAIL  ") + "H-4: reserved CON -> INVALID_ARGS");
+
+            string err4 = ProjectArgs.SanitizeProjectName(new string('x', BridgeConfig.MaxProjectNameLength + 1),
+                BridgeConfig.MaxProjectNameLength, out _);
+            ok += err4 != null ? 1 : 0;
+            Console.WriteLine((err4 != null ? "PASS  " : "FAIL  ") + "H-4: имя длиннее MaxProjectNameLength -> INVALID_ARGS");
+
+            string sn5;
+            string err5 = ProjectArgs.SanitizeProjectName("road:1*2?", BridgeConfig.MaxProjectNameLength, out sn5);
+            ok += err5 == null && sn5 == "road_1_2_" ? 1 : 0;
+            Console.WriteLine((err5 == null && sn5 == "road_1_2_" ? "PASS  " : "FAIL  ") +
+                "H-4: ':*?' -> '_' :: " + sn5);
+
+            string sn6;
+            string err6 = ProjectArgs.SanitizeProjectName("проект.", BridgeConfig.MaxProjectNameLength, out sn6);
+            ok += err6 == null && sn6 == "проект_" ? 1 : 0;
+            Console.WriteLine((err6 == null && sn6 == "проект_" ? "PASS  " : "FAIL  ") +
+                "H-4: хвостовая точка -> '_' :: " + sn6);
+
+            string sn7;
+            string err7 = ProjectArgs.SanitizeProjectName("road/1", BridgeConfig.MaxProjectNameLength, out sn7);
+            ok += err7 == null && sn7 == "road_1" ? 1 : 0;
+            Console.WriteLine((err7 == null && sn7 == "road_1" ? "PASS  " : "FAIL  ") +
+                "H-4: '/' -> '_' :: " + sn7);
+
+            string sn8;
+            string err8 = ProjectArgs.SanitizeProjectName("  нормальное имя  ", BridgeConfig.MaxProjectNameLength, out sn8);
+            ok += err8 == null && sn8 == "нормальное имя" ? 1 : 0;
+            Console.WriteLine((err8 == null && sn8 == "нормальное имя" ? "PASS  " : "FAIL  ") +
+                "H-4: trim по краям :: '" + sn8 + "'");
+
+            string err9 = ProjectArgs.SanitizeProjectName("///", BridgeConfig.MaxProjectNameLength, out _);
+            ok += err9 != null ? 1 : 0;
+            Console.WriteLine((err9 != null ? "PASS  " : "FAIL  ") + "H-4: пустое после санитизации -> INVALID_ARGS");
+
+            if (ok != cases) _failures += cases - ok;
+        }
+
+        // ---- ТЗ v0.4.1 H-1: BelongsToDirDirect (только прямые дети) ----
+        private static void Test_H1_BelongsToDirDirect()
+        {
+            int ok = 0;
+            const int cases = 4;
+            string baseDir = "local:///C:/proj";
+
+            var direct = new FakeNode("local:///C:/proj/Модели", "folder");
+            var nested = new FakeNode("local:///C:/proj/Модели/ЦММ/Eg.sfcx", "dtm");
+            var other = new FakeNode("local:///C:/proj-evil/x", "dtm");
+            var twoSeg = new FakeNode("local:///C:/proj/Модели/ЦММ", "folder");
+
+            ok += ProjectArgs.BelongsToDirDirect(direct, baseDir) ? 1 : 0;
+            Console.WriteLine((ProjectArgs.BelongsToDirDirect(direct, baseDir) ? "PASS  " : "FAIL  ") +
+                "H-1: прямой ребёнок проходит");
+
+            ok += !ProjectArgs.BelongsToDirDirect(nested, baseDir) ? 1 : 0;
+            Console.WriteLine((!ProjectArgs.BelongsToDirDirect(nested, baseDir) ? "PASS  " : "FAIL  ") +
+                "H-1: узел 3-го уровня НЕ прямой ребёнок (раньше матчился — H-1)");
+
+            ok += !ProjectArgs.BelongsToDirDirect(other, baseDir) ? 1 : 0;
+            Console.WriteLine((!ProjectArgs.BelongsToDirDirect(other, baseDir) ? "PASS  " : "FAIL  ") +
+                "H-1: соседний каталог ('proj-evil') не проходит");
+
+            ok += !ProjectArgs.BelongsToDirDirect(twoSeg, baseDir) ? 1 : 0;
+            Console.WriteLine((!ProjectArgs.BelongsToDirDirect(twoSeg, baseDir) ? "PASS  " : "FAIL  ") +
+                "H-1: узел 2-го уровня НЕ прямой ребёнок корня");
+
+            if (ok != cases) _failures += cases - ok;
+        }
+
+        // ---- ТЗ v0.4.1 M-1: кумулятивный бюджет байтов ----
+        private static void Test_M1_Sanitize_StringBytesBudget()
+        {
+            // 100 строк по 10 KiB = ~1 MB > MaxSerializedBytes (512 KiB) → Truncated=true
+            List<object> payload = new List<object>();
+            for (int i = 0; i < 100; i++)
+            {
+                payload.Add(new string('x', 10 * 1024));
+            }
+
+            var sanitize = typeof(BridgeServer).GetMethod(
+                "SanitizeObjectRecursive", BindingFlags.NonPublic | BindingFlags.Static);
+            var stateType = typeof(BridgeServer).GetNestedType("SanitizeState", BindingFlags.NonPublic);
+            object state = Activator.CreateInstance(stateType);
+            sanitize.Invoke(null, new[] { (object)payload, (object)0, state });
+            bool truncated = (bool)stateType.GetField("Truncated").GetValue(state);
+
+            Console.WriteLine((truncated ? "PASS  " : "FAIL  ") +
+                "M-1: 100×10 KiB строк -> кумулятивный бюджет превышен, Truncated=true");
+            if (!truncated) _failures++;
+        }
+
+        // ---- ТЗ v0.4.2 H-1: усечение МНОГО-байтовых строк (кириллица: байты > символов) ----
+        private static void Test_H1_Sanitize_MultibyteString()
+        {
+            var sanitize = typeof(BridgeServer).GetMethod(
+                "SanitizeObjectRecursive", BindingFlags.NonPublic | BindingFlags.Static);
+            var stateType = typeof(BridgeServer).GetNestedType("SanitizeState", BindingFlags.NonPublic);
+
+            // 40000 кириллических символов = 80000 байт > 65536; раньше Substring(0, 65536)
+            // на строке длиной 40000 бросал ArgumentOutOfRangeException
+            object state = Activator.CreateInstance(stateType);
+            string result = null;
+            bool threw = false;
+            try
+            {
+                result = (string)sanitize.Invoke(null, new[] {
+                    (object)new string('Я', 40000), (object)0, state });
+            }
+            catch (Exception ex)
+            {
+                threw = true;
+                Console.WriteLine("FAIL  H-1: 40K кириллицы бросил исключение: " + ex.InnerException?.Message);
+            }
+
+            bool truncated = (bool)stateType.GetField("Truncated").GetValue(state);
+            // Усечение по СИМВОЛАМ: 40000 символов < лимита 65536 — строка сохраняется
+            // целиком + маркер (байтовый лимит превышен, символьный нет)
+            bool shapeOk = result != null &&
+                result.EndsWith("[Truncated]", StringComparison.Ordinal) &&
+                result.Length == 40000 + "[Truncated]".Length;
+            Console.WriteLine((!threw && truncated && shapeOk ? "PASS  " : "FAIL  ") +
+                "H-1: 40K кириллицы -> усечение по символам, без исключения" +
+                (threw ? "" : " :: len=" + result.Length));
+            if (threw || !truncated || !shapeOk) _failures++;
+
+            // 40000 ASCII — s.Length == byteCount == 40000 < 65536 → без усечения
+            object state2 = Activator.CreateInstance(stateType);
+            object ascii = sanitize.Invoke(null, new[] {
+                (object)new string('a', 40000), (object)0, state2 });
+            bool asciiTruncated = (bool)stateType.GetField("Truncated").GetValue(state2);
+            Console.WriteLine((!asciiTruncated && ((string)ascii).Length == 40000 ? "PASS  " : "FAIL  ") +
+                "H-1: 40K ASCII (< 64 KiB байт) — без усечения");
+            if (asciiTruncated) _failures++;
+        }
+
+        // ---- ТЗ v0.4.2 H-2: IsInsideDirOrEqual (сценарий 3.6: folder == имя проекта) ----
+        private static void Test_H2_IsInsideDirOrEqual()
+        {
+            int ok = 0;
+            const int cases = 4;
+
+            ok += ProjectArgs.IsInsideDirOrEqual("C:\\Projects\\road1", "C:\\Projects\\road1") ? 1 : 0;
+            Console.WriteLine((ProjectArgs.IsInsideDirOrEqual("C:\\Projects\\road1", "C:\\Projects\\road1")
+                ? "PASS  " : "FAIL  ") + "H-2: равные пути -> true (3.6: folder = имя проекта)");
+
+            ok += ProjectArgs.IsInsideDirOrEqual("C:\\Projects\\road1\\file", "C:\\Projects\\road1") ? 1 : 0;
+            Console.WriteLine((ProjectArgs.IsInsideDirOrEqual("C:\\Projects\\road1\\file", "C:\\Projects\\road1")
+                ? "PASS  " : "FAIL  ") + "H-2: вложенный -> true");
+
+            ok += !ProjectArgs.IsInsideDirOrEqual("C:\\Projects-evil\\x", "C:\\Projects") ? 1 : 0;
+            Console.WriteLine((!ProjectArgs.IsInsideDirOrEqual("C:\\Projects-evil\\x", "C:\\Projects")
+                ? "PASS  " : "FAIL  ") + "H-2: 'Projects-evil' не проходит префикс 'Projects'");
+
+            bool strictEqual = ProjectArgs.IsInsideDir("C:\\Projects\\road1", "C:\\Projects\\road1");
+            ok += !strictEqual ? 1 : 0;
+            Console.WriteLine((!strictEqual ? "PASS  " : "FAIL  ") +
+                "H-2: строгий IsInsideDir равенство не проходит (различие методов сохранено)");
+
+            if (ok != cases) _failures += cases - ok;
+        }
+
+        // ---- ТЗ v0.4.2 M-2: reserved с расширением (CON.txt → INVALID_ARGS) ----
+        private static void Test_M2_Sanitize_ReservedWithExtension()
+        {
+            int ok = 0;
+            const int cases = 5;
+
+            foreach (string name in new[] { "CON.txt", "con.TXT", "COM1.zip", "NUL" })
+            {
+                string err = ProjectArgs.SanitizeProjectName(name, BridgeConfig.MaxProjectNameLength, out _);
+                ok += err != null ? 1 : 0;
+                Console.WriteLine((err != null ? "PASS  " : "FAIL  ") +
+                    "M-2: '" + name + "' -> INVALID_ARGS");
+            }
+
+            string sn;
+            string errOk = ProjectArgs.SanitizeProjectName("CONSOLE", BridgeConfig.MaxProjectNameLength, out sn);
+            ok += errOk == null && sn == "CONSOLE" ? 1 : 0;
+            Console.WriteLine((errOk == null ? "PASS  " : "FAIL  ") +
+                "M-2: 'CONSOLE' (не reserved) -> OK :: " + sn);
+
+            if (ok != cases) _failures += cases - ok;
         }
 
         // ---- H1: неоднозначность по имени (ТЗ v0.4.0: FindModelByPathidOrName при

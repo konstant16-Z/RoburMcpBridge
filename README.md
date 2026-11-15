@@ -43,7 +43,7 @@ C# Bridge → Robur.
 | `robur_execute` | Generic execute по UID (sync; `async_` → jobId) |
 | `robur_job_status` | Async poll (QUEUED/RUNNING/DONE/ERROR) |
 | `robur_open_project` | Открытие проекта по пути |
-| `robur_create_project` | Создание проекта (sync/async) |
+| `robur_create_project` | Создание проекта (sync/async) — в подпапке `<folder>/<name>/`; bridge_env отдаёт `projectFolderConvention` |
 | `robur_get_active_project` | Что открыто: alias, uri, modified (v0.3.9) |
 | `robur_list_models` | Дерево проекта: pathid/name/modelType/uri (v0.3.9) |
 | `robur_activate_item` | «Сделать текущим» узел дерева (v0.3.9) |

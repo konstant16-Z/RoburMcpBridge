@@ -5,6 +5,95 @@
 [TRANSPORT_TESTS.md](plugin-registry/RoburMcpBridge/TRANSPORT_TESTS.md),
 [LIFECYCLE_TESTS.md](plugin-registry/RoburMcpBridge/LIFECYCLE_TESTS.md)).
 
+## v0.4.2 (2026-11-15) — исправление находок аудита v0.4.1 (ТЗ v0.4.2, отчёт 33)
+
+### High
+- **H-1**: `SanitizeObjectRecursive` — усечение много-байтовых строк ПО СИМВОЛАМ
+  (`Math.Min(s.Length, MaxStringLength)`); раньше `Substring(0, 65536)` на строке короче
+  65536 символов (40000 кириллицы = 80000 байт) бросал `ArgumentOutOfRangeException` →
+  `RESULT_SERIALIZATION_FAILED` на выполненной команде.
+- **H-2**: `IsInsideDirOrEqual` — сценарий 3.6 «folder уже оканчивается на имя проекта»
+  больше не ломается containment-страховкой (равенство легально); `IsInsideDir` — строгое
+  (шаблоны), не тронуто.
+
+### Medium
+- **M-1**: `backupPath` считается от ФАКТИЧЕСКОЙ папки проекта (`<folder>/<name>.~backup`),
+  а не от папки-родителя; документировано — `backupPath` ожидаемый, фактический `~backup`
+  появляется после сохранения (Robur).
+- **M-2**: reserved-имена Windows отсекаются и с расширением (`CON.txt`, `com1.zip` —
+  Windows резолвит в устройство).
+
+### Low
+- **L-1/L-2**: очистка `_activePipe` до continue и поглощение `waitTask` после таймаута
+  `WaitForConnection` (stale-ссылка/unobserved exception).
+- **L-3**: консервативность `state.Bytes` при усечении — комментарий.
+- **L-4**: `nameChanged` — только санитизация; Trim пробелов не считается (PROTOCOL).
+- **L-5**: `activate_item` — `opened` → `newlyOpened` («открыто этим вызовом») + новое поле
+  `isOpen` (фактическое состояние после активации).
+- **L-6**: INSTALL header v0.4.2. **L-7**: отклонение H-1 v0.4.1 (GetChildBaseDir(root)
+  = DirectoryUri, компенсировано BelongsToDirDirect) зафиксировано как эквивалент ТЗ.
+- **L-8**: live-проба двух dwg в одной папке — оба окна активируются раздельно
+  (`editorWindowActivated=true` ×2); опасение аудита по хостовому GetWindowUid не
+  подтвердилось.
+
+### Инфраструктура
+- Проверка баннеров версий: `scripts/check_banners.py` (баннер каждого .cs = BridgeVersion);
+  подключена к сборке (csproj Target `CheckBanners`) и к git pre-commit hook. Рассинхрон
+  баннеров возникал дважды (v0.4.0/v0.4.1) — цель поймала реальный случай на первой же
+  сборке v0.4.2.
+
+### Верификация
+Сборка 0/0 (CheckBanners OK); pytest 54 PASSED (+test_activate_item_newly_opened_flag);
+C# unit `ProjectToolsTests` 14/14 (H-1 40K кириллицы/ASCII, IsInsideDirOrEqual, reserved
+с расширением); live edu 16.0.62.12 — A1, struct (H-2/M-1/L-5/L-8), e2e 19/19.
+
+## v0.4.1 (2026-11-15) — аудит v0.4.0 + 3.6 (ТЗ v0.4.1, отчёт 32)
+
+### High (H-1…H-5)
+- **H-1**: принадлежность каталогу — только ПРЯМЫЕ дети (`BelongsToDirDirect`; у корня
+  DirectoryUri матчит и вложенных — M1 в корне возвращал вложенную папку как existing,
+  orphan-diff снимал всё дерево).
+- **H-2**: вложенность 3+ уровней подтверждена live (list_models видит все уровни,
+  pathid round-trip, дедуп во вложенной папке).
+- **H-3**: PROTOCOL/INSTRUCTIONS/INSTALL — новый путь
+  `<folder>/<sanitizedName>/<sanitizedName>.rbprojx` после `TIMED_OUT_RUNNING` (агент не
+  найдёт проект по старому пути и создаст дубль). **Breaking change:**
+  `bridge_project_open` со старым путём `<folder>/<name>.rbprojx` → `PROJECT_NOT_FOUND`.
+- **H-4**: санитизация имени проекта — сегменты `.`/`..` и зарезервированные имена
+  Windows → INVALID_ARGS; недопустимые символы → «_»; хвостовые точки/пробелы → «_»;
+  длина > 100 → INVALID_ARGS; containment `<folder>/<sanitizedName>` (страховка).
+- **H-5**: `PATH_TOO_LONG` — путь до `.rbprojx` > 200 (net48, long path не гарантирован).
+
+### Medium (M-1…M-11)
+- **M-1**: кумулятивный бюджет санитайзера `MaxSerializedBytes` (512 KiB, UTF-8 байты
+  строк).
+- **M-2**: `EndUpdate` в finally обёрнут (сбой не маскирует исходное исключение).
+- **M-3**: пост-проверка `ModelType=="folder"` в create_folder.
+- **M-4**: `bridge_env` отдаёт `projectFolderConvention` + `projectNameSanitized`.
+- **M-5**: расширенный ответ create: `requestedName`, `sanitizedName`, `nameChanged`,
+  `projectFolder`, `folderExisted`, `backupPath`.
+- **M-8**: существующая непустая подпапка → `PROJECT_FOLDER_CONFLICT`.
+- **M-11**: `BeginUpdate` при `ActionIsExecuting` → `UI_BUSY`.
+- M-6/M-7/M-9/M-10: covered (санитизация+конфликт, лимиты, доки, pathid round-trip).
+
+### Low (L-1…L-7)
+- **L-1**: `RegistryPathId` — `TrimEnd('/')`; **L-2**: относительный путь шаблона — от
+  `InstalledTemplatePath`; **L-3**: `~backup` не удаляется при удалении проекта —
+  задокументировано; **L-6**: маркер `[Truncated]` в классификаторе; **L-7**: заголовки
+  v0.4.1. L-4 (undo history) — live-проверка; L-5 — комментарий.
+
+### BridgeServer
+- **H-пред (v0.4.0 H3, остаток)**: deadlock после 3 неудачных публикаций реестра устранён —
+  таймаут `WaitForConnection` (30 с) возвращает цикл на повтор `PublishEntry`.
+
+### Верификация
+Сборка 0/0; pytest 52 PASSED; C# unit `ProjectToolsTests` 11/11; live на edu 16.0.62.12 —
+A1 PASSED, struct-проба расширена (H-1/H-2/H-4/H-5/M-3/M-8/M-10), e2e 19/19.
+
+### Breaking change
+`bridge_project_open` со старым путём `<folder>/<name>.rbprojx` (без подпапки) →
+`PROJECT_NOT_FOUND` — конвенция подпапки 3.6. См. PROTOCOL.md «Зависание в UI».
+
 ## v0.4.0 (2026-11-15) — аудит v0.3.9: исправление находок (ТЗ v0.4.0, отчёт 31)
 
 ### High (H1–H5)

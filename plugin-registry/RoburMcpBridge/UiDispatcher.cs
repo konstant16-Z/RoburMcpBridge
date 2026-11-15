@@ -1,4 +1,4 @@
-// RoburMcpBridge — UiDispatcher (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+// RoburMcpBridge — UiDispatcher (v0.4.2; UI-диспетчер (без изменений с ТЗ_038))
 using System;
 using System.ComponentModel;
 using System.Runtime.ExceptionServices;

@@ -155,6 +155,53 @@ async def test_ui_busy_is_tool_error_without_retry_advice():
 
 
 @pytest.mark.anyio
+async def test_activate_item_newly_opened_flag():
+    # ТЗ v0.4.2 L-5: robur_activate_item пробрасывает newlyOpened/isOpen без изменений
+    bridge = FakeBridge(ok({
+        "status": "ok", "activated": True, "via": "editor-window",
+        "newlyOpened": True, "isOpen": True,
+        "planLayerActivated": False, "editorWindowActivated": True,
+    }))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool(
+            "robur_activate_item", {"pathid_or_name": ":Модели/Чертёж.dwp"})
+    assert not result.is_error
+    assert bridge.calls == [("execute", "bridge_project_activate_item", [":Модели/Чертёж.dwp"])]
+    assert "newlyOpened" in text_of(result) and "isOpen" in text_of(result)
+
+
+@pytest.mark.anyio
+async def test_project_folder_conflict_and_path_too_long_are_tool_errors():
+    # ТЗ v0.4.1 H-5/M-8: новые коды → ToolError, без «safe to retry»
+    bridge = FakeBridge(raising(BridgeRejected("PROJECT_FOLDER_CONFLICT", "folder exists and is not empty")))
+    async with Client(build_server(bridge)) as client:
+        conflict = await client.call_tool("robur_create_project", {"name": "road1"})
+    assert conflict.is_error and "PROJECT_FOLDER_CONFLICT" in text_of(conflict)
+    assert "safe to retry" not in text_of(conflict).lower()
+
+    bridge2 = FakeBridge(raising(BridgeRejected("PATH_TOO_LONG", "project path is too long (214 > 200)")))
+    async with Client(build_server(bridge2)) as client:
+        toolong = await client.call_tool("robur_create_project", {"name": "road1"})
+    assert toolong.is_error and "PATH_TOO_LONG" in text_of(toolong)
+
+
+@pytest.mark.anyio
+async def test_create_project_passes_sanitized_response_through():
+    # ТЗ v0.4.1 M-5/M-6: расширенный ответ create пробрасывается как есть
+    bridge = FakeBridge(ok({
+        "status": "ok", "opened": True, "alias": "rbproj",
+        "requestedName": "road:1", "sanitizedName": "road_1",
+        "nameChanged": True, "folderExisted": False,
+        "projectFolder": "C:/p/road_1", "backupPath": "C:/p/road_1.~backup",
+    }))
+    async with Client(build_server(bridge)) as client:
+        result = await client.call_tool("robur_create_project", {"name": "road:1"})
+    assert not result.is_error
+    assert bridge.calls == [("execute", "bridge_project_create", ["road:1", None, "rbproj", None])]
+    assert "sanitizedName" in text_of(result)
+
+
+@pytest.mark.anyio
 async def test_project_open_create_failed_are_tool_errors():
     # ТЗ v0.4.0 M4: PROJECT_OPEN_FAILED / PROJECT_CREATE_FAILED → ToolError с кодом
     bridge = FakeBridge(raising(BridgeRejected("PROJECT_OPEN_FAILED", "openfile returned null")))

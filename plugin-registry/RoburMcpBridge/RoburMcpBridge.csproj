@@ -15,10 +15,22 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- ТЗ v0.4.0 §7: C# unit-тесты (tests/csharp/projecttools) тестируют internal ProjectArgs
+    <!-- ТЗ v0.4.1 §7: C# unit-тесты (tests/csharp/projecttools) тестируют internal ProjectArgs
          и private-члены BridgeServer через friend-сборку. Только для тестового exe. -->
     <InternalsVisibleTo Include="ProjectToolsTests" />
   </ItemGroup>
+
+  <PropertyGroup>
+    <!-- scripts/ лежит на два уровня выше каталога csproj (RoburMcpBridge/scripts) -->
+    <BannerCheckScript Condition="'$(BannerCheckScript)' == ''">$(MSBuildThisFileDirectory)..\..\scripts\check_banners.py</BannerCheckScript>
+  </PropertyGroup>
+
+  <Target Name="CheckBanners" BeforeTargets="Build">
+    <!-- ТЗ v0.4.2: рассинхрон баннеров версий возникал дважды (v0.4.0/v0.4.1) —
+         перед сборкой проверяем, что баннер каждого .cs совпадает с BridgeVersion.
+         Требует python в PATH (он же нужен для pytest этого репо). -->
+    <Exec Command="python &quot;$(BannerCheckScript)&quot; --quiet" />
+  </Target>
 
   <ItemGroup>
     <Reference Include="Topomatic.ApplicationPlatform">

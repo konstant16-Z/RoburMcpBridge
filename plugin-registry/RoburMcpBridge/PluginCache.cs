@@ -1,4 +1,4 @@
-// RoburMcpBridge — PluginCache (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+// RoburMcpBridge — PluginCache (v0.4.2; кэш плагинов (без изменений с ТЗ_038))
 using System;
 using System.IO;
 using System.Threading;

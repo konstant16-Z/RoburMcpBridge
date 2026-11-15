@@ -1,4 +1,4 @@
-// RoburMcpBridge — Allowlist (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+// RoburMcpBridge — Allowlist (v0.4.2; allowlist pipe-клиента (без изменений с ТЗ_038))
 using System;
 using System.Collections.Generic;
 using System.IO;

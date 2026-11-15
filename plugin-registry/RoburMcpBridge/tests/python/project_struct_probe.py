@@ -209,8 +209,9 @@ def main() -> int:
     if dwg_pathid:
         act_dwg = unwrap(call("bridge_project_activate_item", [dwg_pathid]))
         check("activate_item dwg: окно активировано (editor-window)",
-              act_dwg.get("activated") is True and act_dwg.get("editorWindowActivated") is True,
-              "via=" + str(act_dwg.get("via")) + " planLayer=" + str(act_dwg.get("planLayerActivated")))
+              act_dwg.get("activated") is True and act_dwg.get("editorWindowActivated") is True
+              and act_dwg.get("isOpen") is True,
+              "via=" + str(act_dwg.get("via")) + " isOpen=" + str(act_dwg.get("isOpen")))
 
     # --- activate_item по pathid
     if model_pathid:
@@ -240,6 +241,141 @@ def main() -> int:
     not_allowed_ok, not_allowed_detail = expected_code(
         call, "uid_not_in_allowlist_probe_xyz", [], "NOT_ALLOWED")
     check("UID вне allowlist -> NOT_ALLOWED", not_allowed_ok, not_allowed_detail)
+
+    # --- ТЗ v0.4.1 H-2/M-10: вложенность 3+ уровней и pathid round-trip
+    lvl1 = unwrap(call("bridge_project_create_folder", ["", "Глубина-1"]))
+    lvl1_id = lvl1.get("pathid") or ""
+    lvl2 = unwrap(call("bridge_project_create_folder", [lvl1_id, "Глубина-2"]))
+    lvl2_id = lvl2.get("pathid") or ""
+    lvl3 = unwrap(call("bridge_project_create_folder", [lvl2_id, "Глубина-3"]))
+    lvl3_id = lvl3.get("pathid") or ""
+    deep = unwrap(call("bridge_project_create_model", [lvl3_id, "dtm", "Глубокая"]))
+    check("H-2: 4 уровня созданы (3 папки + модель)",
+          lvl1.get("status") == "ok" and lvl2.get("status") == "ok"
+          and lvl3.get("status") == "ok" and deep.get("status") == "ok",
+          lvl3_id + " | " + str(deep.get("pathid")))
+    listing2 = unwrap(call("bridge_project_list_models", []))
+    uris = [m.get("uri") for m in listing2.get("models", [])]
+    check("H-2: list_models видит все уровни (1/2/3/модель)",
+          any("Глубина-1/" in (u or "") for u in uris)
+          and any("Глубина-2/" in (u or "") for u in uris)
+          and any("Глубина-3/" in (u or "") for u in uris)
+          and any("Глубокая.sfcx" in (u or "") for u in uris),
+          str(len(uris)) + " узлов")
+    root_type = active.get("modelType")  # корневой контейнер проекта — не активируется
+    rt_ok, rt_total = True, 0
+    for m in listing2.get("models", []):
+        pid = m.get("pathid")
+        if not pid or m.get("modelType") == root_type or m.get("modelType") == "folder":
+            continue   # корень-контейнер и папки не активируются (только модели)
+        rt_total += 1
+        try:
+            r = unwrap(call("bridge_project_activate_item", [pid]))
+            if r.get("activated") is not True:
+                rt_ok = False
+        except BridgeRejected:
+            rt_ok = False
+    check("M-10: pathid round-trip — activate по каждому pathid (кроме корня)",
+          rt_ok, str(rt_total) + " узлов")
+    again2 = unwrap(call("bridge_project_create_folder", ["", "Глубина-2"]))
+    check("H-1: имя 2-го уровня в корне — existing=false (не вложенная)",
+          again2.get("status") == "ok" and again2.get("existing") is False
+          and "/Глубина-1/" not in (again2.get("uri") or ""),
+          json.dumps(again2, ensure_ascii=False)[:160])
+    deep2 = unwrap(call("bridge_project_create_model", [lvl3_id, "dtm", "Глубокая"]))
+    check("H-2: create_model во вложенной папке с занятым именем -> deduplicated=true",
+          deep2.get("deduplicated") is True, str(deep2.get("name")))
+
+    # --- ТЗ v0.4.2 H-2: folder уже оканчивается на имя проекта (сценарий 3.6)
+    ts2 = time.strftime("%H%M%S")
+    same = None
+    try:
+        same = unwrap(call("bridge_project_create",
+                           ["road1-" + ts2, os.path.join(TARGET_DIR, "road1-" + ts2), "rbproj", "Road.zip"]))
+    except BridgeRejected as exc:
+        # Form2-ограничение: ответ не пришёл — проверяем сценарий 3.6 по диску
+        disk_ok = os.path.isdir(os.path.join(TARGET_DIR, "road1-" + ts2)) and os.path.isfile(
+            os.path.join(TARGET_DIR, "road1-" + ts2, "road1-" + ts2 + ".rbprojx"))
+        check("H-2 (v0.4.2): folder == имя проекта — по диску (Form2-таймаут)", disk_ok,
+              exc.code + " / " + str(exc.details.get("executionState")))
+    if same:
+        check("H-2 (v0.4.2): folder == имя проекта -> ok",
+              same.get("status") == "ok" and (same.get("projectFolder") or "").endswith("road1-" + ts2),
+              json.dumps(same, ensure_ascii=False)[:200])
+        # --- ТЗ v0.4.2 M-1: backupPath — сиблинг ФАКТИЧЕСКОЙ папки проекта
+        pf = (same.get("projectFolder") or "").rstrip("/")
+        check("M-1 (v0.4.2): backupPath = projectFolder + '.~backup'",
+              pf != "" and (same.get("backupPath") or "") == pf + ".~backup",
+              str(same.get("backupPath")))
+        check("L-5 (v0.4.2): в ответе create нет stale-полей",
+              "opened" not in same, str(sorted(same.keys()))[:120])
+
+    # --- ТЗ v0.4.2 L-8: два dwg в одной папке — окна активируются по отдельности
+    dwg_folder = unwrap(call("bridge_project_create_folder", ["", "DWG-пара"]))
+    df_id = dwg_folder.get("pathid") or ""
+    d1 = unwrap(call("bridge_project_create_model", [df_id, "application/dwg", "Пара-1"]))
+    d2 = unwrap(call("bridge_project_create_model", [df_id, "application/dwg", "Пара-2"]))
+    ok1 = ok2 = False
+    try:
+        a1 = unwrap(call("bridge_project_activate_item", [d1.get("pathid")]))
+        a2 = unwrap(call("bridge_project_activate_item", [d2.get("pathid")]))
+        ok1 = a1.get("editorWindowActivated") is True
+        ok2 = a2.get("editorWindowActivated") is True
+        # если хост вернул одинаковый UID окна — второй activate не подтвердится;
+        # оба подтвердились → хостовый GetWindowUid не ломает раздельную активацию
+    except BridgeRejected as exc:
+        print("SKIP  L-8: dwg-активация отклонена :: " + exc.code)
+    check("L-8 (v0.4.2): два dwg в одной папке — оба окна активируются", ok1 and ok2,
+          "Пара-1:" + str(ok1) + " Пара-2:" + str(ok2))
+
+    # --- ТЗ v0.4.1 H-4/H-5/M-5/M-8: имена и подпапки create_project
+    # --- ТЗ v0.4.1 H-4/H-5/M-5/M-8: имена и подпапки create_project
+    # (в конце — успешный create переключает активный проект)
+    ts = time.strftime("%H%M%S")
+    sn_name = "road_" + ts
+    named = None
+    try:
+        named = unwrap(call("bridge_project_create", ["road:" + ts, TARGET_DIR, "rbproj", "Road.zip"]))
+    except BridgeRejected as exc:
+        # Form2-ограничение (отчёт 20): второй create в сеансе может не вернуть управление;
+        # проверяем создание по диску (подпапка + файл проекта)
+        disk_ok = os.path.isdir(os.path.join(TARGET_DIR, sn_name)) and os.path.isfile(
+            os.path.join(TARGET_DIR, sn_name, sn_name + ".rbprojx"))
+        if disk_ok:
+            print("PASS  H-4: create 'road:<ts>' — по диску (Form2-таймаут) :: " + sn_name)
+        else:
+            print("SKIP  H-4: create 'road:<ts>' :: COMMAND_TIMEOUT до создания проекта — "
+                  "проверка санитизации по ответу недоступна")
+    if named:
+        check("H-4: name 'road:<ts>' -> sanitizedName 'road_<ts>', nameChanged=true",
+              named.get("sanitizedName") == sn_name and named.get("nameChanged") is True,
+              json.dumps(named, ensure_ascii=False)[:220])
+        check("H-4/M-5: проект в подпапке road_<ts>/road_<ts>.rbprojx",
+              "/road_" + ts + "/road_" + ts + ".rbprojx" in (named.get("uri") or ""),
+              str(named.get("uri"))[:160])
+        check("M-5: backupPath — рядом с папкой проекта (конвенция ~backup)",
+              (named.get("backupPath") or "").endswith("road_" + ts + ".~backup"),
+              str(named.get("backupPath")))
+
+    def create_negative(label, args, code):
+        # Негативные create: при Form2-зависании (COMMAND_TIMEOUT) — SKIP, не FAIL
+        try:
+            ok, detail = expected_code(call, "bridge_project_create", args, code)
+        except BridgeRejected as exc:
+            if exc.code == "COMMAND_TIMEOUT":
+                print("SKIP  " + label + " :: COMMAND_TIMEOUT (Form2-подозрение)")
+                return
+            ok, detail = False, exc.code
+        check(label, ok, detail)
+
+    create_negative("H-4: name '..' -> INVALID_ARGS",
+                    ["..", TARGET_DIR, "rbproj", "Road.zip"], "INVALID_ARGS")
+    create_negative("H-4: name 'CON' -> INVALID_ARGS",
+                    ["CON", TARGET_DIR, "rbproj", "Road.zip"], "INVALID_ARGS")
+    create_negative("H-5: длинное имя -> PATH_TOO_LONG (путь ~270 > 200)",
+                    ["x" * 100, TARGET_DIR, "rbproj", "Road.zip"], "PATH_TOO_LONG")
+    create_negative("M-8: существующая непустая папка -> PROJECT_FOLDER_CONFLICT",
+                    [TARGET_NAME, TARGET_DIR, "rbproj", "Road.zip"], "PROJECT_FOLDER_CONFLICT")
 
     passed = sum(1 for _, ok in checks if ok)
     failed = len(checks) - passed

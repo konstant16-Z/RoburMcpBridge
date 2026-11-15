@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeServer (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+// RoburMcpBridge — BridgeServer (v0.4.2; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
 using System.IO;
 using System;
 using System.Collections;
@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Security.AccessControl;
+using System.Text;
 using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
@@ -267,6 +268,38 @@ namespace RoburMcpBridge
                         null
                     );
 
+                    // ТЗ v0.4.1 H-пред (v0.4.0 H3, остаток): при неудачной публикации
+                    // реестра burst-повторы конечны, а без записи в реестр клиент не
+                    // подключится — цикл стоял бы на WaitForConnection навсегда. Таймаут
+                    // ожидания возвращает управление в цикл: итерация повторит PublishEntry.
+                    Task timeoutTask = Task.Delay(BridgeConfig.WaitForConnectionTimeoutMs, token);
+                    Task completed = await Task.WhenAny(waitTask, timeoutTask).ConfigureAwait(false);
+                    if (completed != waitTask)
+                    {
+                        // таймаут: клиент не пришёл — закрываем пайп, цикл повторит
+                        // публикацию и создаст новый пайп.
+                        // ТЗ v0.4.2 L-1: сбрасываем _activePipe до continue (иначе ссылка
+                        // на disposed pipe переживает итерацию); L-2: поглощаем waitTask
+                        // (unobserved exception после Dispose пайпа).
+                        if (!token.IsCancellationRequested && !registryPublished)
+                        {
+                            BridgeLog.Warn("no client within " + BridgeConfig.WaitForConnectionTimeoutMs +
+                                " ms — republishing registry on next iteration");
+                        }
+                        lock (Sync)
+                        {
+                            if (_activePipe == pipe)
+                            {
+                                _activePipe = null;
+                            }
+                        }
+                        try { pipe.Dispose(); } catch { }
+                        try { await waitTask.ConfigureAwait(false); } catch { }
+                        pipe = null;
+                        if (token.IsCancellationRequested) break;
+                        continue;
+                    }
+
                     using (token.Register(() => { try { pipe.Close(); } catch { } }))
                     {
                         await waitTask.ConfigureAwait(false);
@@ -467,6 +500,8 @@ namespace RoburMcpBridge
                 case "PROJECT_OPEN_FAILED": return "ProjectOpenFailed";      // ТЗ v0.4.0 M4
                 case "PROJECT_CREATE_FAILED": return "ProjectCreateFailed";  // ТЗ v0.4.0 M4
                 case "PROJECT_NOT_TRUSTED": return "ProjectNotTrusted";      // ТЗ v0.4.0 L3
+                case "PROJECT_FOLDER_CONFLICT": return "ProjectFolderConflict"; // ТЗ v0.4.1 M-8
+                case "PATH_TOO_LONG": return "PathTooLong";                  // ТЗ v0.4.1 H-5
                 case "ITEM_NOT_FOUND": return "ItemNotFound";
                 case "ITEM_AMBIGUOUS": return "ItemAmbiguous";
                 case "ACTIVATE_FAILED": return "ActivateFailed";             // ТЗ v0.4.0 M5
@@ -1395,6 +1430,9 @@ namespace RoburMcpBridge
             // О3: признаки для serializationStatus конверта результата
             public bool Truncated;
             public bool Unsupported;
+            // ТЗ v0.4.1 M-1: кумулятивный бюджет UTF-8 байтов строк — 5000 × 64 KiB
+            // иначе дают ~320 MB и падение на сериализации.
+            public long Bytes;
         }
 
         // Б4: проверка типа исключения по всей цепочке базовых типов
@@ -1409,8 +1447,10 @@ namespace RoburMcpBridge
 
         private static string TruncateText(string text, int maxLength)
         {
+            // ТЗ v0.4.1 L-6: усечённый текст помечается маркером (агент видит, что сообщение
+            // неполное), а не обрезается молча.
             if (text == null || text.Length <= maxLength) return text;
-            return text.Substring(0, maxLength);
+            return text.Substring(0, maxLength) + "[Truncated]";
         }
 
         /// <summary>
@@ -1444,15 +1484,32 @@ namespace RoburMcpBridge
                 return "[Truncated]";
             }
 
-            // ТЗ v0.4.0 H4.2: предел длины строки — гигантская строка терялась при
-            // сериализации (лимит кадра) и приводила к INTERNAL_ERROR; усекаем с маркером.
+            // ТЗ v0.4.0 H4.2 + v0.4.1 M-1: предел длины строки и кумулятивный бюджет
+            // UTF-8 байтов — гигантские результаты терялись при сериализации (лимит кадра)
+            // и приводили к INTERNAL_ERROR; усекаем с маркером.
             if (obj is string)
             {
+                // ТЗ v0.4.2 H-1: байтовый лимит может превышаться МНОГО-байтовой строкой,
+                // длина которой меньше лимита (40000 кириллических символов = 80000 байт >
+                // 65536) — Substring по лимиту байтов бросал ArgumentOutOfRangeException.
+                // Усечение — по символам: Math.Min(s.Length, MaxStringLength).
                 string s = (string)obj;
-                if (s.Length > BridgeConfig.MaxStringLength)
+                int byteCount = Encoding.UTF8.GetByteCount(s);
+                if (byteCount > BridgeConfig.MaxStringLength)
                 {
                     state.Truncated = true;
-                    return s.Substring(0, BridgeConfig.MaxStringLength) + "[Truncated]";
+                    int charLimit = Math.Min(s.Length, BridgeConfig.MaxStringLength);
+                    s = s.Substring(0, charLimit) + "[Truncated]";
+                    // ТЗ v0.4.2 L-3: консервативно — фактический вывод <= бюджета,
+                    // Truncated может сработать раньше, чем необходимо.
+                    state.Bytes += Math.Min(byteCount, BridgeConfig.MaxStringLength);
+                    return s;
+                }
+                state.Bytes += byteCount;
+                if (state.Bytes > BridgeConfig.MaxSerializedBytes)
+                {
+                    state.Truncated = true;
+                    return "[Truncated]";
                 }
                 return s;
             }

@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeJson (v0.3.8; разбиение Module.cs по ТЗ_038 §3.1 — только перемещение)
+// RoburMcpBridge — BridgeJson (v0.4.2; JavaScriptSerializer-фабрика (без изменений с ТЗ_038))
 using System.Web.Script.Serialization;
 
 
