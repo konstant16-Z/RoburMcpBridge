@@ -18,7 +18,12 @@ import time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-from robur_mcp.bridge_client import BridgeRejected, PipeBridgeClient, list_live_instances  # noqa: E402
+from robur_mcp.bridge_client import (  # noqa: E402
+    BridgeOutcomeUnknown,
+    BridgeRejected,
+    PipeBridgeClient,
+    list_live_instances,
+)
 
 # Расположение тестовых проектов: по умолчанию %TEMP% (Robur показывает предупреждение
 # о недоверенном расположении). Задайте ROBUR_MCP_PROBE_DIR на доверенный путь.
@@ -64,16 +69,30 @@ def main() -> int:
             "execute", uid=uid, args=args, read_timeout=300, timeout_ms=240000,
         )
 
-    def expected_code(fn, uid: str, args: list, code: str) -> tuple[bool, str]:
+    def expected_code(fn, uid: str, args: list, code: str, *, rethrow_timeout=False) -> tuple[bool, str]:
+        # T-A7 (v0.4.4-fix): rethrow_timeout=True — COMMAND_TIMEOUT НЕ глотается
+        # (честный crash вместо тихого SKIP); BridgeOutcomeUnknown — несовпадение
         try:
             result = unwrap(fn(uid, args))
             actual = result.get("code") or json.dumps(result, ensure_ascii=False)[:160]
             return (result.get("status") == "error" and actual == code), actual
         except BridgeRejected as exc:
+            if rethrow_timeout and exc.code == "COMMAND_TIMEOUT":
+                raise
             return (exc.code == code, exc.code + "/" + str(exc.details.get("executionState")))
+        except BridgeOutcomeUnknown as exc:
+            return False, "BridgeOutcomeUnknown: " + str(exc)
 
     env = unwrap(client.call("execute", uid="bridge_env", args=[], read_timeout=60))
     check("env: мост жив", env.get("status") == "ok", str(env.get("status")))
+
+    # v0.4.4 (пользователь): тестовые проекты — в ДОВЕРЕННОМ хранилище
+    # (defaultProjectDirectory из bridge_env). %TEMP% вне доверенных хранилищ →
+    # PROJECT_NOT_TRUSTED ( FileManager.HasDrive). ROBUR_MCP_PROBE_DIR перекрывает.
+    default_dir = env.get("defaultProjectDirectory")
+    if default_dir and not os.environ.get("ROBUR_MCP_PROBE_DIR"):
+        globals()["TARGET_DIR"] = default_dir
+        print("TARGET_DIR = " + default_dir + " (defaultProjectDirectory)")
 
     # --- до открытия проекта: PROJECT_NOT_OPENED (только если реально ничего не открыто)
     active_before = unwrap(call("bridge_project_get_active", []))
@@ -83,7 +102,20 @@ def main() -> int:
     else:
         print("SKIP  list_models без проекта: в Robur уже открыт проект")
 
+    def close_quietly(hint: str = "") -> None:
+        # Наблюдение пользователя: create при ГРЯЗНОМ предыдущем проекте открывает
+        # SaveRequest-диалог в UI (человек должен ответить) — это и есть механизм
+        # Form2-зависания create (модальный диалог держит UI-поток). close-all
+        # СОХРАНЯЕТ всё молча (v0.4.3) и опустошает ProjectList → следующий create
+        # не встречает грязного предыдущего → без диалогов и зависаний.
+        try:
+            unwrap(call("bridge_project_close", []))
+        except BridgeRejected as exc:
+            if exc.code != "PROJECT_NOT_OPENED":
+                print("WARN  close_quietly" + hint + ": " + exc.code)
+
     # --- создаём тестовый проект (с толерантностью к Form2-ограничению, отчёт 20)
+    close_quietly(" (перед create#1: закрыть остаток прошлой пробы)")
     create_result: dict = {}
     try:
         create_result = unwrap(call("bridge_project_create", [TARGET_NAME, TARGET_DIR, "rbproj", "Road.zip"]))
@@ -288,16 +320,28 @@ def main() -> int:
 
     # --- ТЗ v0.4.2 H-2: folder уже оканчивается на имя проекта (сценарий 3.6)
     ts2 = time.strftime("%H%M%S")
+    close_quietly(" (перед create#2 road1: сохранить mcp-struct молча)")
     same = None
     try:
         same = unwrap(call("bridge_project_create",
                            ["road1-" + ts2, os.path.join(TARGET_DIR, "road1-" + ts2), "rbproj", "Road.zip"]))
     except BridgeRejected as exc:
-        # Form2-ограничение: ответ не пришёл — проверяем сценарий 3.6 по диску
+        # SMELL-fix (ревью v0.4.4): ЛЮБОЙ BridgeRejected, кроме COMMAND_TIMEOUT, —
+        # реальная ошибка create → FAIL, не маскировать под Form2-SKIP
+        if exc.code != "COMMAND_TIMEOUT":
+            check("H-2 (v0.4.2): folder == имя проекта", False, exc.code)
+            same = None
+        # Form2-ограничение: ответ не пришёл — проверяем сценарий 3.6 по диску;
+        # артефактов нет (Form2 завис ДО создания) — честный SKIP (ревью v0.4.4-fix:
+        # «46/46 или честно SKIP для Form2»), FAIL вводил бы в заблуждение
         disk_ok = os.path.isdir(os.path.join(TARGET_DIR, "road1-" + ts2)) and os.path.isfile(
             os.path.join(TARGET_DIR, "road1-" + ts2, "road1-" + ts2 + ".rbprojx"))
-        check("H-2 (v0.4.2): folder == имя проекта — по диску (Form2-таймаут)", disk_ok,
-              exc.code + " / " + str(exc.details.get("executionState")))
+        if disk_ok:
+            check("H-2 (v0.4.2): folder == имя проекта — по диску (Form2-таймаут)", True,
+                  exc.code + " / " + str(exc.details.get("executionState")) + " (артефакты на диске)")
+        else:
+            print("SKIP  H-2 (v0.4.2): folder == имя проекта :: COMMAND_TIMEOUT без артефактов "
+                  "(Form2-ограничение, M40/M46) — сценарий 3.6 не покрыт этим прогоном")
     if same:
         check("H-2 (v0.4.2): folder == имя проекта -> ok",
               same.get("status") == "ok" and (same.get("projectFolder") or "").endswith("road1-" + ts2),
@@ -330,23 +374,28 @@ def main() -> int:
           "Пара-1:" + str(ok1) + " Пара-2:" + str(ok2))
 
     # --- ТЗ v0.4.1 H-4/H-5/M-5/M-8: имена и подпапки create_project
-    # --- ТЗ v0.4.1 H-4/H-5/M-5/M-8: имена и подпапки create_project
     # (в конце — успешный create переключает активный проект)
     ts = time.strftime("%H%M%S")
     sn_name = "road_" + ts
+    close_quietly(" (перед create#3 road: сохранить road1 с dwg-парами молча)")
     named = None
     try:
         named = unwrap(call("bridge_project_create", ["road:" + ts, TARGET_DIR, "rbproj", "Road.zip"]))
     except BridgeRejected as exc:
-        # Form2-ограничение (отчёт 20): второй create в сеансе может не вернуть управление;
-        # проверяем создание по диску (подпапка + файл проекта)
-        disk_ok = os.path.isdir(os.path.join(TARGET_DIR, sn_name)) and os.path.isfile(
-            os.path.join(TARGET_DIR, sn_name, sn_name + ".rbprojx"))
-        if disk_ok:
-            print("PASS  H-4: create 'road:<ts>' — по диску (Form2-таймаут) :: " + sn_name)
+        # SMELL-fix (ревью v0.4.4): реальная ошибка create (PROJECT_CREATE_FAILED,
+        # PROJECT_NOT_TRUSTED, ...) → FAIL, не маскировать под Form2-SKIP
+        if exc.code != "COMMAND_TIMEOUT":
+            check("H-4: create 'road:<ts>' -> sanitizedName 'road_<ts>'", False, exc.code)
         else:
-            print("SKIP  H-4: create 'road:<ts>' :: COMMAND_TIMEOUT до создания проекта — "
-                  "проверка санитизации по ответу недоступна")
+            # Form2-ограничение (отчёт 20): второй create в сеансе может не вернуть управление;
+            # проверяем создание по диску (подпапка + файл проекта)
+            disk_ok = os.path.isdir(os.path.join(TARGET_DIR, sn_name)) and os.path.isfile(
+                os.path.join(TARGET_DIR, sn_name, sn_name + ".rbprojx"))
+            if disk_ok:
+                print("PASS  H-4: create 'road:<ts>' — по диску (Form2-таймаут) :: " + sn_name)
+            else:
+                print("SKIP  H-4: create 'road:<ts>' :: COMMAND_TIMEOUT до создания проекта — "
+                      "проверка санитизации по ответу недоступна")
     if named:
         check("H-4: name 'road:<ts>' -> sanitizedName 'road_<ts>', nameChanged=true",
               named.get("sanitizedName") == sn_name and named.get("nameChanged") is True,
@@ -359,14 +408,10 @@ def main() -> int:
               str(named.get("backupPath")))
 
     def create_negative(label, args, code):
-        # Негативные create: при Form2-зависании (COMMAND_TIMEOUT) — SKIP, не FAIL
-        try:
-            ok, detail = expected_code(call, "bridge_project_create", args, code)
-        except BridgeRejected as exc:
-            if exc.code == "COMMAND_TIMEOUT":
-                print("SKIP  " + label + " :: COMMAND_TIMEOUT (Form2-подозрение)")
-                return
-            ok, detail = False, exc.code
+        # T-A7 (v0.4.4-fix): негативные create — fast-reject до CreateProject,
+        # COMMAND_TIMEOUT здесь не ожидается и НЕ глотается (rethrow_timeout=True):
+        # зависание = честный crash пробы, а не тихий SKIP
+        ok, detail = expected_code(call, "bridge_project_create", args, code, rethrow_timeout=True)
         check(label, ok, detail)
 
     create_negative("H-4: name '..' -> INVALID_ARGS",
@@ -377,6 +422,27 @@ def main() -> int:
                     ["x" * 100, TARGET_DIR, "rbproj", "Road.zip"], "PATH_TOO_LONG")
     create_negative("M-8: существующая непустая папка -> PROJECT_FOLDER_CONFLICT",
                     [TARGET_NAME, TARGET_DIR, "rbproj", "Road.zip"], "PROJECT_FOLDER_CONFLICT")
+
+    # --- v0.4.4-fix (наблюдение пользователя: «5 сообщений об сохранение» при закрытии
+    # Robur после пробы): проба оставляла ГРЯЗНЫЕ проекты (узлы, созданные после save-шага)
+    # — приложение при закрытии давало SaveRequest по каждому. Уборка в конце пробы:
+    # close-all (save-by-default) → приложение закрывается молча.
+    try:
+        closed = unwrap(call("bridge_project_close", []))
+        projects = closed.get("projects") or []
+        check("close: уборка — closed>=1, у записей есть savedModels (fix #1)",
+              closed.get("status") == "ok" and (closed.get("closed") or 0) >= 1
+              and all("savedModels" in p for p in projects),
+              "closed=" + str(closed.get("closed")) + ", total=" + str(closed.get("total")))
+        active_after = unwrap(call("bridge_project_get_active", []))
+        check("close: после уборки opened=false",
+              active_after.get("opened") is False,
+              str(active_after.get("opened")))
+    except BridgeRejected as exc:
+        check("close: уборка — PROJECT_NOT_OPENED (нечего закрывать)",
+              exc.code == "PROJECT_NOT_OPENED", exc.code)
+    except BridgeOutcomeUnknown as exc:
+        print("SKIP  close: уборка :: BridgeOutcomeUnknown: " + str(exc))
 
     passed = sum(1 for _, ok in checks if ok)
     failed = len(checks) - passed

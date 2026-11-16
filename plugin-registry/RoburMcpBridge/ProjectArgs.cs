@@ -1,4 +1,4 @@
-// RoburMcpBridge — ProjectArgs (v0.4.3; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
+// RoburMcpBridge — ProjectArgs (v0.4.4; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
 // ModelProject.GetModelIds(), ТЗ v0.4.0: GetChilds контейнеров наполняется лениво из SoftReferences
 // и у свежесозданных/незагруженных папок пуст — наблюдение приёмки v0.3.9 и отчёт 31)
 using System;
@@ -226,6 +226,69 @@ namespace RoburMcpBridge
         }
 
         /// <summary>
+        /// Валидация имени ЭЛЕМЕНТА дерева (модель/папка в create_model/create_folder) —
+        /// ТЗ v0.4.4 M-3. Строже SanitizeProjectName: путь-разделители и ":" отклоняются
+        /// (":" ломает разбор pathid), недопустимые символы НЕ заменяются, а отклоняются.
+        /// Возвращает null при успехе (clean заполнен) или текст ошибки INVALID_ARGS.
+        /// </summary>
+        public static string SanitizeItemName(string name, out string clean)
+        {
+            clean = null;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return "name is required";
+            }
+
+            clean = name.Trim();
+
+            if (clean.IndexOf('/') >= 0 || clean.IndexOf('\\') >= 0)
+            {
+                return "name contains path separators";
+            }
+
+            // Не Contains(".."): имена вида «Трасса..1» легальны, опасен точный сегмент
+            if (clean == "." || clean == "..")
+            {
+                return "name contains '.' or '..' path segments";
+            }
+
+            if (clean.IndexOf(':') >= 0)
+            {
+                return "name contains ':' (would be parsed as pathid)";
+            }
+
+            if (clean.EndsWith(".") || clean.EndsWith(" "))
+            {
+                return "name must not end with '.' or space";
+            }
+
+            foreach (char ch in Path.GetInvalidFileNameChars())
+            {
+                if (clean.IndexOf(ch) >= 0)
+                {
+                    return "name contains invalid characters";
+                }
+            }
+
+            // v0.4.4-fix #4: base до ПЕРВОЙ точки — GetFileNameWithoutExtension снимал
+            // только последнее расширение ('CON.tar.gz' → 'CON.tar' и промахивался,
+            // та же механика, что M-1 v0.4.3-патча для SanitizeProjectName)
+            int firstDot = clean.IndexOf('.');
+            string baseName = firstDot < 0 ? clean : clean.Substring(0, firstDot);
+            if (ReservedWindowsNames.Contains(clean) || ReservedWindowsNames.Contains(baseName))
+            {
+                return "name is a reserved Windows device name";
+            }
+
+            if (clean.Length > BridgeConfig.MaxProjectNameLength)
+            {
+                return "name is too long (" + clean.Length + " > " + BridgeConfig.MaxProjectNameLength + ")";
+            }
+
+            return null;
+        }
+
+        /// <summary>
         /// Разрешение шаблона проекта (ТЗ v0.4.0 H2): голое имя ищется ТОЛЬКО в
         /// InstalledTemplatePath; путь с разделителями/корнем/«..» канонизируется
         /// (Path.GetFullPath) и обязан лежать внутри InstalledTemplatePath. Нарушение →
@@ -261,15 +324,38 @@ namespace RoburMcpBridge
                 Path.IsPathRooted(template) ||
                 template.IndexOf("..", StringComparison.Ordinal) >= 0;
 
-            // ТЗ v0.4.1 L-2: относительный путь с разделителями (например sub/Road.zip)
-            // резолвится от InstalledTemplatePath, а не от cwd процесса.
+            // ТЗ v0.4.1 L-2 + v0.4.4 H-1: относительный путь с разделителями (например
+            // sub/Road.zip) резолвится от InstalledTemplatePath, а не от cwd процесса;
+            // контейнмент обязателен — ".." внутри template выйдет за папку.
             if (hasPath && !Path.IsPathRooted(template) && !string.IsNullOrEmpty(folder))
             {
-                string fromFolder = Path.Combine(folder, template);
-                if (File.Exists(fromFolder))
+                try
                 {
-                    return Path.GetFullPath(fromFolder);
+                    // v0.4.4-fix #10: расширение '.zip' добавляется, если его нет
+                    // ('sub/Road' → 'sub/Road.zip' внутри доверенного каталога)
+                    string fromFolder = Path.GetFullPath(Path.Combine(folder, template));
+                    if (File.Exists(fromFolder) && IsInsideDir(fromFolder, folder))
+                    {
+                        return fromFolder;
+                    }
+
+                    string fromFolderZip = fromFolder.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                        ? fromFolder
+                        : fromFolder + ".zip";
+                    if (File.Exists(fromFolderZip) && IsInsideDir(fromFolderZip, folder))
+                    {
+                        return fromFolderZip;
+                    }
                 }
+                catch
+                {
+                    return null;
+                }
+
+                // v0.4.4-fix #6: не проваливаться в Path.GetFullPath(template) от cwd —
+                // folder-относительный путь, не разрешившийся внутри доверенного каталога,
+                // возвращает null (cwd процесса недоверен)
+                return null;
             }
 
             if (!hasPath)
@@ -488,7 +574,15 @@ namespace RoburMcpBridge
 
             try
             {
-                string rest = node.Uri.AsAbsoluteUri.Substring(baseDirAbs.Length + 1);
+                // ТЗ v0.4.4 M-2: хвостовой '/' в URI папки давал rest = "Folder/" с '/'
+                // → false; TrimEnd снимает хвостовые разделители.
+                // v0.4.4-fix #2: rest пуст (uri папки == baseDir) — папка НЕ ребёнок самой
+                // себе; раньше возвращала true и могла матчиться сама.
+                string rest = node.Uri.AsAbsoluteUri.Substring(baseDirAbs.Length + 1).TrimEnd('/', '\\');
+                if (rest.Length == 0)
+                {
+                    return false;
+                }
                 return rest.IndexOf('/') < 0 && rest.IndexOf('\\') < 0;
             }
             catch

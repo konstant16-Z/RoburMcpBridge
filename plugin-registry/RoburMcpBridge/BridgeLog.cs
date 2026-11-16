@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeLog (v0.4.3; журнал bridge.log (без изменений с ТЗ_038))
+// RoburMcpBridge — BridgeLog (v0.4.4; журнал bridge.log (без изменений с ТЗ_038))
 using System;
 using System.Diagnostics;
 using System.Globalization;
@@ -71,13 +71,18 @@ namespace RoburMcpBridge
         public static void Write(string stage)
         {
             if (!Enabled) return;
-            try
+            // ТЗ v0.4.4 L-11: AppendAllText под lock — параллельные потоки (bootstrap,
+            // UI-команды) иначе перемешивали строки трассировки
+            lock (typeof(BridgeTrace))
             {
-                System.IO.File.AppendAllText(FilePath,
-                    DateTime.Now.ToString("o", CultureInfo.InvariantCulture)
-                    + " [" + Process.GetCurrentProcess().Id + "] " + stage + Environment.NewLine);
+                try
+                {
+                    System.IO.File.AppendAllText(FilePath,
+                        DateTime.Now.ToString("o", CultureInfo.InvariantCulture)
+                        + " [" + Process.GetCurrentProcess().Id + "] " + stage + Environment.NewLine);
+                }
+                catch { }
             }
-            catch { }
         }
     }
 }

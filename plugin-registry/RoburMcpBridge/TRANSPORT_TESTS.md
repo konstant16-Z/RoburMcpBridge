@@ -14,10 +14,13 @@ overlapped I/O: ReadFile/WriteFile с OVERLAPPED+event, ожидание WaitFor
 
 | ID | Требование | Тест / источник | Файл / расположение | Тип доказательства | Статус |
 |---|---|---|---|---|---|
-| W1 | WriteFile с OVERLAPPED: по таймауту CancelIo → GetOverlappedResult(TRUE) → ERROR_OPERATION_ABORTED → исход неизвестен | test_write_cancel_io_timeout_raises_pipe_write_partial: WriteFile→IO_PENDING, Wait→WAIT_TIMEOUT, **CancelIo вызван ровно 1 раз**, GetOverlappedResult→995 → PipeWritePartial("write timed out") | test_transport_w12.py | Automated test | PASSED |
-| W2 | ReadFile с OVERLAPPED: по таймауту CancelIo → ERROR_OPERATION_ABORTED → PipeReadTimeout; буфер/событие не освобождаются до завершения отмены | test_read_cancel_io_timeout_raises_pipe_read_timeout: ReadFile→IO_PENDING, Wait→WAIT_TIMEOUT, **CancelIo вызван ровно 1 раз**, GetOverlappedResult→995 → PipeReadTimeout | test_transport_w12.py | Automated test | PASSED |
-| W3 | Механика CancelIo + GetOverlappedResult + OVERLAPPED.hEvent при отмене (оригинал: заголовок bridge_client.py, ТЗ rev.6 — «перекрывающийся ввод-вывод (ReadFile/WriteFile с OVERLAPPED, CancelIo, GetOverlappedResult, OVERLAPPED.hEvent)») | Механика CancelIo/abort покрыта W1+W2 (CancelIo ровно 1 раз, ветка ERROR_OPERATION_ABORTED, возврат None); hEvent-привязка — через реальный pywintypes.OVERLAPPED-подменитель с присвоением hEvent | test_transport_w12.py (W1+W2) | Automated test | PASSED |
+| W1 | WriteFile с OVERLAPPED: по таймауту CancelIo → GetOverlappedResult(TRUE) → ERROR_OPERATION_ABORTED → исход неизвестен | test_write_cancel_io_timeout_raises_pipe_write_partial: WriteFile→IO_PENDING, Wait→WAIT_TIMEOUT, **строгий порядок CancelIo → GetOverlappedResult(TRUE) → CloseHandle** (v0.4.4 T-1), wait=True и `overlapped.hEvent is fake_event` проверяются, GetOverlappedResult→995 → PipeWritePartial("write timed out") | test_transport_w12.py | Automated test | PASSED |
+| W2 | ReadFile с OVERLAPPED: по таймауту CancelIo → ERROR_OPERATION_ABORTED → PipeReadTimeout; буфер/событие не освобождаются до завершения отмены | test_read_cancel_io_timeout_raises_pipe_read_timeout: ReadFile→IO_PENDING, Wait→WAIT_TIMEOUT, **строгий порядок CancelIo → GetOverlappedResult(TRUE) → CloseHandle** (v0.4.4 T-1), GetOverlappedResult→995 → PipeReadTimeout | test_transport_w12.py | Automated test | PASSED |
+| W3 | Механика CancelIo + GetOverlappedResult + OVERLAPPED.hEvent при отмене (оригинал: заголовок bridge_client.py, ТЗ rev.6 — «перекрывающийся ввод-вывод (ReadFile/WriteFile с OVERLAPPED, CancelIo, GetOverlappedResult, OVERLAPPED.hEvent)») | Механика CancelIo/abort покрыта W1+W2 (CancelIo ровно 1 раз, ветка ERROR_OPERATION_ABORTED, возврат None); v0.4.4 T-1: hEvent-привязка проверяется прямо (`assert overlapped.hEvent is fake_event`) в fake_get_overlapped | test_transport_w12.py (W1+W2) | Automated test | PASSED |
 | W4 | SetNamedPipeHandleState(PIPE_READMODE_MESSAGE) на клиентском дескрипторе (оригинал: заголовок bridge_client.py, ТЗ rev.6) | pipe_transport_probe.py: настоящий message-пайп, клиент `CreateFile(FILE_FLAG_OVERLAPPED)` → `SetNamedPipeHandleState(PIPE_READMODE_MESSAGE)` → успешный обмен кадрами | tests/python/pipe_transport_probe.py | Live | PASSED |
+| W5 | ТЗ v0.4.4 H-3: после ERROR_IO_PENDING запрос у ядра — сбой завершения записи → PipeWritePartial (outcome unknown), не PipeWriteError (retry запрещён) | test_write_error_after_io_pending_raises_partial: WriteFile→IO_PENDING, Wait→WAIT_OBJECT_0, GetOverlappedResult→232 (ERROR_BROKEN_PIPE) → PipeWritePartial с winerror 232 | test_transport_w12.py | Automated test | PASSED |
+| W6 | ТЗ v0.4.4 M-6: WAIT_FAILED → явная ошибка (не блокирующий GetOverlappedResult); CancelIo не вызывается | test_wait_failed_raises: WriteFile→IO_PENDING, Wait→WAIT_FAILED → PipeWritePartial (winerror от GetLastError); GetOverlappedResult должен был бы бросить AssertionError, CancelIo — пусто | test_transport_w12.py | Automated test | PASSED |
+| W7 | ТЗ v0.4.4 M-6: гонка отмены — операция успела завершиться между CancelIo и GetOverlappedResult: байты валидны (write — успешна; read — возвращает данные) | test_cancel_io_race_returns_bytes: CancelIo → GetOverlappedResult вернул len(data) → write без исключения; read-вариант возвращает buffer[:10] | test_transport_w12.py | Automated test | PASSED |
 
 **История (v0.3.7→v0.3.8):** в v0.3.7 W1–W4 были NOT_COVERED с неверной предпосылкой ТЗ_037 §4.3
 («polling через PeekNamedPipe») — факт: транспорт overlapped I/O + CancelIo (см. docstring `_complete`).
@@ -44,6 +47,13 @@ bridge_status-конверт) PASSED **дважды** на Robur rail 16.0.50.8 
 новых W/T-ID не требует.
 
 **Linux-прогон W1–W3 (2026-11-12, отчёт 27 §9):** `test_transport_w12.py` **2/2 PASSED** в WSL2
-Ubuntu (Python 3.14.4, pytest 9.0.2; pywin32 отсутствует — кроссплатформенные стабы
-`_install_win32_stubs()` работают на реальном Linux). Измерение «Linux/CI NOT_RUN» из отчёта 26.1
-закрыто live.
+Ubuntu (Python 3.14.4, pytest 9.0.2; pywin32 отсутствует — кроссплатформенные стабы работают на
+реальном Linux). Измерение «Linux/CI NOT_RUN» из отчёта 26.1 закрыто live.
+
+**v0.4.4 (2026-11-16, T-1):** файл переработан — top-level `import pywintypes/win32*` удалены,
+стабы создаются в фикстуре `win32_env` через `monkeypatch.setitem(sys.modules)` (глобальная
+мутация sys.modules при импорте файла устранена; на не-Windows коллекция не требует pywin32);
+W1/W2 проверяют строгий порядок CancelIo → GetOverlappedResult(TRUE) → CloseHandle и параметры
+(wait=True, hEvent); добавлены W5 (H-3) / W6+W7 (M-6). Итог — 5 тестов в файле. Попутно тесты
+поймали реальный баг: `_complete` звал `win32api.GetLastError()` без `import win32api`
+(NameError на WAIT_FAILED) — исправлено в v0.4.4.

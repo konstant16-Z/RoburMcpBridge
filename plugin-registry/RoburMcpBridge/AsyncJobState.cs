@@ -1,4 +1,4 @@
-// RoburMcpBridge — AsyncJobState (v0.4.3; состояние async-задач (без изменений с ТЗ_038))
+// RoburMcpBridge — AsyncJobState (v0.4.4; состояние async-задач (без изменений с ТЗ_038))
 using System;
 
 

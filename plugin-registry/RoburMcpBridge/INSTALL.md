@@ -1,4 +1,4 @@
-# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.3)
+# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.4)
 
 ## Состав
 
@@ -87,6 +87,9 @@ python -c "import sys; sys.path.insert(0,'.'); from robur_mcp.bridge_client impo
    мост подчистит на следующем старте). Мост также удаляет СВОЙ `RoburMcpBridge.*.json`
    на старте/стопе (`PluginCache.InvalidateOnce`/`DeleteNow`); kill → перезапуск без проекта —
    мост стартует (проверено 2026-11-11).
+   Известное ограничение (v0.4.4 L-1, Won't fix): защита от переиспользования PID сверяет
+   `processStartTimeUtc` без учёта DST fall-back — в час осеннего перевода часов (1 раз в год)
+   живой экземпляр может быть ошибочно отвергнут как чужой; обход — перезапуск Robur.
 2. Скопировать новую DLL в Bin.
 3. Запустить Robur: `broadcasts: assembly_loaded` → `bridge_start` → Pipe → registry `<pid>.json`.
 4. Лог-проверка: `%LOCALAPPDATA%\Topomatic\RoburMcpBridge\bridge.log` — строки `module initialized`,

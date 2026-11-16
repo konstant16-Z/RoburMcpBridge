@@ -1,4 +1,4 @@
-// RoburMcpBridge — RegistryManager (v0.4.3; реестр экземпляров (PublishEntry -> bool, повторы H3))
+// RoburMcpBridge — RegistryManager (v0.4.4; реестр экземпляров (PublishEntry -> bool, повторы H3))
 using System.ComponentModel;
 using System;
 using System.Collections.Generic;

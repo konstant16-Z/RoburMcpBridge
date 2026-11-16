@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeServer (v0.4.3; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
+// RoburMcpBridge — BridgeServer (v0.4.4; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
 using System.IO;
 using System;
 using System.Collections;
@@ -86,52 +86,37 @@ namespace RoburMcpBridge
 
         public static void Stop()
         {
+            // ТЗ v0.4.4 M-5: lock не держится во время Join (lock-inversion), _cts
+            // обнуляется/Dispose под lock, UnpublishEntry — после завершения потока
+            // и только если ЭТОТ поток всё ещё числится (гонка с быстрым рестартом
+            // не удаляет <pid>.json нового экземпляра).
             Thread thread;
+            CancellationTokenSource cts;
             lock (Sync)
             {
                 thread = _bootstrapThread;
+                cts = _cts;
+                _cts = null;
 
-                try
-                {
-                    if (_cts != null)
-                    {
-                        _cts.Cancel();
-                    }
-                }
-                catch { }
-
-                try
-                {
-                    NamedPipeServerStream p = _activePipe;
-                    if (p != null)
-                    {
-                        p.Close();
-                    }
-                }
-                catch { }
-
-                // Ждём завершения bootstrap-потока (кроме случая вызова из него самого):
-                // иначе повторный bridge_start увидит живой поток и молча ничего не сделает.
-                Thread t = _bootstrapThread;
-                if (t != null && t != Thread.CurrentThread)
-                {
-                    try { t.Join(2000); } catch { }
-                }
-
-                RegistryManager.UnpublishEntry();
+                try { cts?.Cancel(); } catch { }
+                try { _activePipe?.Close(); } catch { }
                 _state = "stopped";
             }
 
-            // Ждём завершения фонового цикла вне lock: если bootstrap заблокирован
-            // в UiDispatcher.Invoke, остановка не должна вешать UI-поток навсегда.
             if (thread != null && thread != Thread.CurrentThread && thread.IsAlive)
             {
                 try { thread.Join(3000); } catch { }
             }
 
+            try { cts?.Dispose(); } catch { }
+
             lock (Sync)
             {
-                if (_bootstrapThread == thread) _bootstrapThread = null;
+                if (_bootstrapThread == thread)
+                {
+                    RegistryManager.UnpublishEntry();
+                    _bootstrapThread = null;
+                }
             }
 
             // Уже после остановки: путь сборки известен всегда, кэш можно удалить.
@@ -170,7 +155,15 @@ namespace RoburMcpBridge
             finally
             {
                 // Реестр не должен переживать остановленный мост (ghost <pid>.json).
-                RegistryManager.UnpublishEntry();
+                // ТЗ v0.4.4 M-5: очистка только если ЭТОТ поток ещё числится — иначе
+                // гонка с новым экземпляром (быстрый рестарт) удаляла его <pid>.json.
+                lock (Sync)
+                {
+                    if (_bootstrapThread == Thread.CurrentThread)
+                    {
+                        RegistryManager.UnpublishEntry();
+                    }
+                }
                 if (token.IsCancellationRequested) _state = "stopped";
             }
         }
@@ -216,8 +209,12 @@ namespace RoburMcpBridge
                 try
                 {
                     PipeSecurity ps = new PipeSecurity();
-                    SecurityIdentifier sid = WindowsIdentity.GetCurrent().User;
-                    ps.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
+                    // ТЗ v0.4.4 M-7: WindowsIdentity — IDisposable, оборачиваем в using
+                    using (WindowsIdentity wi = WindowsIdentity.GetCurrent())
+                    {
+                        SecurityIdentifier sid = wi.User;
+                        ps.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
+                    }
                     // Б7: сетевые клиенты не допускаются (NetworkSid Deny).
                     // WorldSid по этому пункту не добавляем.
                     SecurityIdentifier networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
@@ -235,6 +232,15 @@ namespace RoburMcpBridge
 
                     lock (Sync)
                     {
+                        // v0.4.4-fix #5: Stop() мог отменить token между созданием пайпа и
+                        // публикацией — не оставляем _activePipe на отменённом пайпе
+                        if (token.IsCancellationRequested)
+                        {
+                            pipe.Dispose();
+                            pipe = null;
+                            break;
+                        }
+
                         _activePipe = pipe;
                     }
 
@@ -252,12 +258,20 @@ namespace RoburMcpBridge
 
                         for (int attempt = 1; attempt <= 3 && !registryPublished; attempt++)
                         {
+                            // v0.4.4-fix #5: при Stop() не публикуем запись в реестр —
+                            // мёртвая запись вводила бы клиентов в заблуждение
+                            if (token.IsCancellationRequested)
+                            {
+                                break;
+                            }
+
                             registryPublishAttempts++;
                             registryPublished = RegistryManager.PublishEntry();
                             if (!registryPublished)
                             {
                                 BridgeLog.Warn("registry publish failed (attempt " + registryPublishAttempts + ") — retrying in 1 s");
-                                Task.Delay(1000).Wait();
+                                // ТЗ v0.4.4 M-7: await вместо sync-Wait (async-метод), с токеном
+                                await Task.Delay(1000, token).ConfigureAwait(false);
                             }
                         }
                     }
@@ -272,32 +286,39 @@ namespace RoburMcpBridge
                     // реестра burst-повторы конечны, а без записи в реестр клиент не
                     // подключится — цикл стоял бы на WaitForConnection навсегда. Таймаут
                     // ожидания возвращает управление в цикл: итерация повторит PublishEntry.
-                    Task timeoutTask = Task.Delay(BridgeConfig.WaitForConnectionTimeoutMs, token);
-                    Task completed = await Task.WhenAny(waitTask, timeoutTask).ConfigureAwait(false);
-                    if (completed != waitTask)
+                    // ТЗ v0.4.4 M-7: связанный CTS — timeoutTask отменяется сразу после
+                    // WhenAny (не висит на 30 с после подключения клиента)
+                    using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token))
                     {
-                        // таймаут: клиент не пришёл — закрываем пайп, цикл повторит
-                        // публикацию и создаст новый пайп.
-                        // ТЗ v0.4.2 L-1: сбрасываем _activePipe до continue (иначе ссылка
-                        // на disposed pipe переживает итерацию); L-2: поглощаем waitTask
-                        // (unobserved exception после Dispose пайпа).
-                        if (!token.IsCancellationRequested && !registryPublished)
+                        Task timeoutTask = Task.Delay(BridgeConfig.WaitForConnectionTimeoutMs, timeoutCts.Token);
+                        Task completed = await Task.WhenAny(waitTask, timeoutTask).ConfigureAwait(false);
+                        timeoutCts.Cancel();
+
+                        if (completed != waitTask)
                         {
-                            BridgeLog.Warn("no client within " + BridgeConfig.WaitForConnectionTimeoutMs +
-                                " ms — republishing registry on next iteration");
-                        }
-                        lock (Sync)
-                        {
-                            if (_activePipe == pipe)
+                            // таймаут: клиент не пришёл — закрываем пайп, цикл повторит
+                            // публикацию и создаст новый пайп.
+                            // ТЗ v0.4.2 L-1: сбрасываем _activePipe до continue (иначе ссылка
+                            // на disposed pipe переживает итерацию); L-2: поглощаем waitTask
+                            // (unobserved exception после Dispose пайпа).
+                            if (!token.IsCancellationRequested && !registryPublished)
                             {
-                                _activePipe = null;
+                                BridgeLog.Warn("no client within " + BridgeConfig.WaitForConnectionTimeoutMs +
+                                    " ms — republishing registry on next iteration");
                             }
+                            lock (Sync)
+                            {
+                                if (_activePipe == pipe)
+                                {
+                                    _activePipe = null;
+                                }
+                            }
+                            try { pipe.Dispose(); } catch { }
+                            try { await waitTask.ConfigureAwait(false); } catch { }
+                            pipe = null;
+                            if (token.IsCancellationRequested) break;
+                            continue;
                         }
-                        try { pipe.Dispose(); } catch { }
-                        try { await waitTask.ConfigureAwait(false); } catch { }
-                        pipe = null;
-                        if (token.IsCancellationRequested) break;
-                        continue;
                     }
 
                     using (token.Register(() => { try { pipe.Close(); } catch { } }))
@@ -371,7 +392,10 @@ namespace RoburMcpBridge
 
                     while (!token.IsCancellationRequested)
                     {
-                        MemoryStream ms = new MemoryStream();
+                        string reqJson;
+                        // ТЗ v0.4.4 M-7: MemoryStream — IDisposable
+                        using (MemoryStream ms = new MemoryStream())
+                        {
                         bool tooLarge = false;
 
                         while (true)
@@ -421,7 +445,9 @@ namespace RoburMcpBridge
                             return;
                         }
 
-                        string reqJson = BridgeConfig.Utf8.GetString(ms.ToArray()).Trim();
+                        reqJson = BridgeConfig.Utf8.GetString(ms.ToArray()).Trim(' ', '\t', '\r', '\n', '\uFEFF');
+
+                        }
                         if (reqJson.Length == 0) continue;
 
                         string responseJson;
@@ -510,6 +536,78 @@ namespace RoburMcpBridge
                 case "MODEL_CREATE_FAILED": return "ModelCreateFailed";
                 case "UI_BUSY": return "UiBusy";                             // ТЗ v0.4.0 M9
                 default: return "CommandError";
+            }
+        }
+
+        /// <summary>
+        /// ТЗ v0.4.4 M-1: сериализация job_status вынесена из HandleRequest — State
+        /// читается один раз (Volatile.Read) вместо 4 независимых чтений (гонка
+        /// Queued→Running→Done давала разорванные поля), сериализация обёрнута в
+        /// try/catch: переполнение MaxJsonLength раньше возвращало INTERNAL_ERROR
+        /// с requestId: null.
+        /// </summary>
+        internal static string SerializeJobStatus(AsyncJobState job, object reqIdObj, DateTime nowUtc, bool diagnostic)
+        {
+            // State всегда пишется Interlocked.Exchange (барьер есть) — CS0420 шумовой
+#pragma warning disable CS0420
+            int state = Volatile.Read(ref job.State);
+#pragma warning restore CS0420
+            long elapsedMs = (long)((state >= AsyncJobState.Done ? job.CompletedUtc : nowUtc) - job.StartedUtc).TotalMilliseconds;
+            if (elapsedMs < 0) elapsedMs = 0;
+
+            object jobResult;
+            string jobExecState;
+            if (state == AsyncJobState.Queued || state == AsyncJobState.Running)
+            {
+                jobResult = new Dictionary<string, object>
+                {
+                    { "state", state == AsyncJobState.Queued ? "QUEUED" : "RUNNING" },
+                    { "startedUtc", job.StartedUtc.ToString("o", CultureInfo.InvariantCulture) },
+                    { "elapsedMs", elapsedMs }
+                };
+                jobExecState = state == AsyncJobState.Running ? "TIMED_OUT_RUNNING" : null;
+            }
+            else if (state >= AsyncJobState.Done)
+            {
+                jobResult = new Dictionary<string, object>
+                {
+                    { "state", state == AsyncJobState.Done ? "DONE" : "ERROR" },
+                    { "envelope", job.Envelope },
+                    { "code", job.ErrorCode },
+                    { "type", job.ErrorType },
+                    { "message", job.ErrorMessage },
+                    { "elapsedMs", elapsedMs }
+                };
+                jobExecState = state == AsyncJobState.Done ? "COMPLETED" : "FAILED";
+            }
+            else
+            {
+                jobResult = new Dictionary<string, object> { { "state", "QUEUED" } };
+                jobExecState = null;
+            }
+
+            try
+            {
+                return BridgeJson.Serialize(new Dictionary<string, object>
+                {
+                    { "protocolVersion", BridgeConfig.ProtocolVersion },
+                    { "requestId", reqIdObj },
+                    { "status", "ok" },
+                    { "error", null },
+                    { "result", jobResult },
+                    { "executionState", jobExecState }
+                });
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Error("SerializeJobStatus", ex);
+                return BuildErrorResponse(
+                    "RESULT_SERIALIZATION_FAILED",
+                    "ResultSerializationFailed",
+                    "Job result could not be serialized",
+                    reqIdObj,
+                    diagnostic,
+                    jobExecState);
             }
         }
 
@@ -785,15 +883,30 @@ namespace RoburMcpBridge
                     { "commands", commands }
                 };
 
-                return serializer.Serialize(new Dictionary<string, object>
+                // ТЗ v0.4.4 M-4: сериализация списка команд обёрнута в try/catch —
+                // переполнение MaxJsonLength раньше давало INTERNAL_ERROR с requestId: null
+                try
                 {
-                    { "protocolVersion", BridgeConfig.ProtocolVersion },
-                    { "requestId", reqIdObj },
-                    { "status", "ok" },
-                    { "error", null },
-                    { "result", resultDict },
-                    { "executionState", null }
-                });
+                    return serializer.Serialize(new Dictionary<string, object>
+                    {
+                        { "protocolVersion", BridgeConfig.ProtocolVersion },
+                        { "requestId", reqIdObj },
+                        { "status", "ok" },
+                        { "error", null },
+                        { "result", resultDict },
+                        { "executionState", null }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    BridgeLog.Error("list_commands serialize", ex);
+                    return BuildErrorResponse(
+                        "RESULT_SERIALIZATION_FAILED",
+                        "ResultSerializationFailed",
+                        "Command list could not be serialized",
+                        reqIdObj,
+                        diagnostic);
+                }
             }
 
             if (action == "job_status")
@@ -820,55 +933,11 @@ namespace RoburMcpBridge
                     return BuildErrorResponse("JOB_NOT_FOUND", "JobNotFound", "unknown or expired jobId", reqIdObj, diagnostic);
                 }
 
-                long elapsedMs = (long)((job.State >= AsyncJobState.Done ? job.CompletedUtc : nowUtc) - job.StartedUtc).TotalMilliseconds;
-                if (elapsedMs < 0) elapsedMs = 0;
-
-                object jobResult;
-                string jobExecState;
-                if (job.State == AsyncJobState.Queued || job.State == AsyncJobState.Running)
-                {
-                    jobResult = new Dictionary<string, object>
-                    {
-                        { "state", job.State == AsyncJobState.Queued ? "QUEUED" : "RUNNING" },
-                        { "startedUtc", job.StartedUtc.ToString("o", CultureInfo.InvariantCulture) },
-                        { "elapsedMs", elapsedMs }
-                    };
-                    // RUNNING: команда выполняется в UI (sync-семантика: занятость UI-потока);
-                    // QUEUED: ещё не началась — executionState не известен.
-                    jobExecState = job.State == AsyncJobState.Running ? "TIMED_OUT_RUNNING" : null;
-                }
-                else if (job.State == AsyncJobState.Done)
-                {
-                    jobResult = new Dictionary<string, object>
-                    {
-                        { "state", "DONE" },
-                        { "envelope", job.Envelope },
-                        { "elapsedMs", elapsedMs }
-                    };
-                    jobExecState = "COMPLETED";
-                }
-                else
-                {
-                    jobResult = new Dictionary<string, object>
-                    {
-                        { "state", "ERROR" },
-                        { "code", job.ErrorCode },
-                        { "type", job.ErrorType },
-                        { "message", job.ErrorMessage },
-                        { "elapsedMs", elapsedMs }
-                    };
-                    jobExecState = "FAILED";
-                }
-
-                return serializer.Serialize(new Dictionary<string, object>
-                {
-                    { "protocolVersion", BridgeConfig.ProtocolVersion },
-                    { "requestId", reqIdObj },
-                    { "status", "ok" },
-                    { "error", null },
-                    { "result", jobResult },
-                    { "executionState", jobExecState }
-                });
+                // ТЗ v0.4.4 M-1: State читается ОДИН раз (Volatile.Read) — раньше 4
+                // независимых чтения при переходе Queued→Running→Done давали разорванные
+                // поля; сериализация обёрнута в try/catch (переполнение MaxJsonLength
+                // возвращало INTERNAL_ERROR с requestId: null).
+                return SerializeJobStatus(job, reqIdObj, nowUtc, diagnostic);
             }
 
             if (action == "execute")
@@ -909,21 +978,25 @@ namespace RoburMcpBridge
                     }
                     else
                     {
+                        // ТЗ v0.4.4 L-6: diagnostic прокидывается и здесь
                         return BuildErrorResponse(
                             "INVALID_ARGS",
                             "InvalidArguments",
                             "Argument list must be an array",
-                            reqIdObj);
+                            reqIdObj,
+                            diagnostic);
                     }
                 }
 
                 if (argsList.Count > BridgeConfig.MaxArgs)
                 {
+                    // ТЗ v0.4.4 L-6: diagnostic прокидывается и здесь
                     return BuildErrorResponse(
                         "TOO_MANY_ARGS",
                         "TooManyArguments",
                         "Arguments count exceeds limit of " + BridgeConfig.MaxArgs,
-                        reqIdObj);
+                        reqIdObj,
+                        diagnostic);
                 }
 
                 // Б8: каждый элемент args — плоский скаляр; вложенные объекты/массивы → INVALID_ARGS.
@@ -977,7 +1050,8 @@ namespace RoburMcpBridge
                             "INVALID_ARGS",
                             "InvalidArguments",
                             "timeoutMs must be an integer",
-                            reqIdObj);
+                            reqIdObj,
+                            diagnostic);
                     }
 
                     if (requested < 1000 || requested > BridgeConfig.MaxExecuteTimeoutMs)
@@ -986,7 +1060,8 @@ namespace RoburMcpBridge
                             "INVALID_ARGS",
                             "InvalidArguments",
                             "timeoutMs must be between 1000 and " + BridgeConfig.MaxExecuteTimeoutMs,
-                            reqIdObj);
+                            reqIdObj,
+                            diagnostic);
                     }
 
                     executeTimeoutMs = requested;
@@ -1485,31 +1560,26 @@ namespace RoburMcpBridge
                 return "[Truncated]";
             }
 
-            // ТЗ v0.4.0 H4.2 + v0.4.1 M-1: предел длины строки и кумулятивный бюджет
-            // UTF-8 байтов — гигантские результаты терялись при сериализации (лимит кадра)
-            // и приводили к INTERNAL_ERROR; усекаем с маркером.
+            // ТЗ v0.4.0 H4.2 + v0.4.1 M-1 + v0.4.4 H-4: предел длины строки и кумулятивный
+            // бюджет UTF-8 байтов. Ранний return s (до бюджетной проверки) обходил
+            // MaxSerializedBytes для набора длинных строк; суррогатная пара UTF-16 на
+            // границе charLimit резалась пополам — ломая UTF-8-кодирование.
             if (obj is string)
             {
-                // ТЗ v0.4.2 H-1 + v0.4.3 M-2/L-1: байтовый лимит может превышаться
-                // МНОГО-байтовой строкой, длина которой меньше лимита (40000 кириллических
-                // символов = 80000 байт > 65536) — усечение по СИМВОЛАМ и только при
-                // реальной потере данных (charLimit < s.Length): маркер без усечения
-                // вводил агента в заблуждение. В бюджет — ФАКТИЧЕСКИЙ вклад входа
-                // (byteCount), а не Math.Min — раньше много-байтовые строки
-                // недооценивались (ТЗ v0.4.3 M-2).
                 string s = (string)obj;
                 int byteCount = Encoding.UTF8.GetByteCount(s);
-                if (byteCount > BridgeConfig.MaxStringLength)
+                if (byteCount > BridgeConfig.MaxStringLength && s.Length > BridgeConfig.MaxStringLength)
                 {
-                    int charLimit = Math.Min(s.Length, BridgeConfig.MaxStringLength);
-                    if (charLimit < s.Length)
+                    int charLimit = BridgeConfig.MaxStringLength;
+                    if (char.IsHighSurrogate(s[charLimit - 1]))
                     {
-                        state.Truncated = true;
-                        s = s.Substring(0, charLimit) + "[Truncated]";
+                        charLimit--;
                     }
-                    state.Bytes += byteCount;
-                    return s;
+                    state.Truncated = true;
+                    s = s.Substring(0, charLimit) + "[Truncated]";
+                    byteCount = Encoding.UTF8.GetByteCount(s);
                 }
+
                 state.Bytes += byteCount;
                 if (state.Bytes > BridgeConfig.MaxSerializedBytes)
                 {
@@ -1572,7 +1642,15 @@ namespace RoburMcpBridge
                 byte[] bytes = (byte[])obj;
                 if (bytes.Length <= 1024)
                 {
-                    return Convert.ToBase64String(bytes);
+                    // ТЗ v0.4.4 M-4: Base64 (до 1368 символов) учитывается в бюджете
+                    string b64 = Convert.ToBase64String(bytes);
+                    state.Bytes += b64.Length;
+                    if (state.Bytes > BridgeConfig.MaxSerializedBytes)
+                    {
+                        state.Truncated = true;
+                        return "[Truncated]";
+                    }
+                    return b64;
                 }
                 // ТЗ v0.4.0 H4.3: усечение байтового массива — тоже Truncated (N2).
                 state.Truncated = true;
@@ -1604,6 +1682,15 @@ namespace RoburMcpBridge
                     List<object> list = new List<object>();
                     foreach (object item in arr)
                     {
+                        // ТЗ v0.4.4 M-4: бюджет (элементы/байты) проверяется в цикле —
+                        // иначе длинный Array/IList обходил MaxSerializedBytes
+                        if (state.Count >= BridgeConfig.MaxSerializeItems ||
+                            state.Bytes > BridgeConfig.MaxSerializedBytes)
+                        {
+                            state.Truncated = true;
+                            list.Add("[Truncated]");
+                            break;
+                        }
                         list.Add(SanitizeObjectRecursive(item, depth + 1, state));
                     }
                     return list.ToArray();
@@ -1620,6 +1707,14 @@ namespace RoburMcpBridge
                     List<object> list = new List<object>();
                     foreach (object item in ilist)
                     {
+                        // ТЗ v0.4.4 M-4: бюджет в цикле (Array/IList симметрично)
+                        if (state.Count >= BridgeConfig.MaxSerializeItems ||
+                            state.Bytes > BridgeConfig.MaxSerializedBytes)
+                        {
+                            state.Truncated = true;
+                            list.Add("[Truncated]");
+                            break;
+                        }
                         list.Add(SanitizeObjectRecursive(item, depth + 1, state));
                     }
                     return list;
@@ -1634,13 +1729,23 @@ namespace RoburMcpBridge
                     {
                         // ТЗ v0.4.0 H4.4/N17: было `count++ > Max` — пропускало Max+1 элементов
                         // (off-by-one); плюс усечение словаря не выставляло Truncated (N2).
-                        if (count >= BridgeConfig.MaxSerializeItems)
+                        // v0.4.4-fix #3: бюджет — ДО каждой записи (count/state.Count/state.Bytes),
+                        // ключ входит в байтовый бюджет (длинные ключи не обходят лимит).
+                        if (count >= BridgeConfig.MaxSerializeItems ||
+                            state.Count >= BridgeConfig.MaxSerializeItems ||
+                            state.Bytes > BridgeConfig.MaxSerializedBytes)
                         {
                             state.Truncated = true;
                             break;
                         }
                         count++;
                         string keyStr = entry.Key != null ? entry.Key.ToString() : "null";
+                        state.Bytes += Encoding.UTF8.GetByteCount(keyStr);
+                        if (state.Bytes > BridgeConfig.MaxSerializedBytes)
+                        {
+                            state.Truncated = true;
+                            break;
+                        }
                         dict[keyStr] = SanitizeObjectRecursive(entry.Value, depth + 1, state);
                     }
                     return dict;

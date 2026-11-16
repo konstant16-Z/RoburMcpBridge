@@ -284,7 +284,10 @@ class PipeBridgeClient:
 
                 # Дальше повторов нет: запрос мог дойти до моста.
                 try:
-                    message = self._read_message(handle, read_timeout or self.read_timeout)
+                    # ТЗ v0.4.4 M-6: read_timeout=0.0 — валидное значение (мгновенный
+                    # не-блокирующий таймаут); `or` заменял его на дефолт
+                    timeout = self.read_timeout if read_timeout is None else read_timeout
+                    message = self._read_message(handle, timeout)
                 except PipeReadTimeout as exc:
                     raise BridgeOutcomeUnknown("Timed out waiting for the bridge response.") from exc
                 except PipeReadError as exc:
@@ -402,20 +405,29 @@ class PipeBridgeClient:
         пока ядро может в них писать. Ошибки операции (pywintypes.error) пробрасываются вызывающему.
         """
         import pywintypes
+        import win32api
         import win32event
         import win32file
 
-        if win32event.WaitForSingleObject(event, int(max(timeout, 0.0) * 1000)) == win32event.WAIT_TIMEOUT:
+        wait_res = win32event.WaitForSingleObject(event, int(max(timeout, 0.0) * 1000))
+        if wait_res == win32event.WAIT_TIMEOUT:
             try:
                 win32file.CancelIo(handle)
             except pywintypes.error:
                 pass
             try:
-                win32file.GetOverlappedResult(handle, overlapped, True)
+                return win32file.GetOverlappedResult(handle, overlapped, True)
             except pywintypes.error as exc:
+                # ТЗ v0.4.4 M-6: гонка отмены — операция успела завершиться, байты
+                # валидны; исключение aborted игнорируем
                 if exc.winerror != ERROR_OPERATION_ABORTED:
                     raise
-            return None
+                return None
+        if wait_res == win32event.WAIT_FAILED:
+            # ТЗ v0.4.4 M-6: WAIT_FAILED раньше уходил в блокирующий
+            # GetOverlappedResult — теперь явная ошибка с кодом
+            raise pywintypes.error(
+                win32api.GetLastError(), "WaitForSingleObject", "wait failed")
         return win32file.GetOverlappedResult(handle, overlapped, True)
 
     def _write(self, handle: Any, data: bytes) -> None:
@@ -436,7 +448,10 @@ class PipeBridgeClient:
             try:
                 written = self._complete(handle, overlapped, event, self.write_timeout)
             except pywintypes.error as exc:
-                raise PipeWriteError(f"{exc.winerror}: {exc.strerror}") from exc
+                # ТЗ v0.4.4 H-3: после ERROR_IO_PENDING запрос уже у ядра — сбой
+                # завершения записи это PipeWritePartial (outcome unknown, повтор
+                # неидемпотентной команды недопустим), а не PipeWriteError (retry)
+                raise PipeWritePartial(f"{exc.winerror}: {exc.strerror}") from exc
             if written is None:
                 # Неизвестно, сколько байт успело уйти и не прочитал ли мост всё сообщение: повторять нельзя.
                 raise PipeWritePartial("write timed out")

@@ -1,6 +1,7 @@
 """Тесты PipeBridgeClient и выбора экземпляра Robur. Не требуют Windows и Robur: win32-вызовы и часы подменены."""
 import json
 import os
+import sys
 import tempfile
 
 import pytest
@@ -20,6 +21,7 @@ from robur_mcp.bridge_client import (
     PipeReadTimeout,
     PipeWriteError,
     PipeWritePartial,
+    _default_is_alive,
     _parse_utc,
     list_live_instances,
     resolve_pipe_name,
@@ -207,11 +209,145 @@ def test_bool_and_int_stay_distinct_in_payload():
     assert "true" in pipe.last_payload.decode("utf-8") and "false" in pipe.last_payload.decode("utf-8")
 
 
-def test_from_env_defaults_connect_timeout_at_least_90():
-    # N14 (ТЗ rev.6): клиент ждёт появления моста минимум 90 с
+def test_from_env_defaults_connect_timeout_at_least_90(monkeypatch):
+    # N14 (ТЗ rev.6) + ТЗ v0.4.4 T-3: переменные окружения машины изолируются —
+    # проверяются именно дефолты
+    monkeypatch.delenv("ROBUR_MCP_CONNECT_TIMEOUT", raising=False)
+    monkeypatch.delenv("ROBUR_MCP_READ_TIMEOUT", raising=False)
     client = PipeBridgeClient.from_env()
     assert client.connect_timeout >= 90.0
     assert client.read_timeout >= 65.0
+
+
+# ── ТЗ v0.4.4 T-3: _default_is_alive (psutil / разница времени старта) ─────────────────────────────────
+
+
+def test_default_is_alive_without_psutil_trusts_entry(monkeypatch):
+    # без psutil запись доверенная: живость проверится при подключении
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "psutil":
+            raise ImportError("stub: psutil отсутствует")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    entry = {"pid": 4242, "processStartTimeUtc": "2026-11-08T12:34:56.7890123Z"}
+    assert _default_is_alive(entry) is True
+
+
+def _install_fake_psutil(monkeypatch, create_time=None, raise_error=False):
+    """Подмена sys.modules['psutil']: Error и Process одного модуля,
+    чтобы except psutil.Error в _default_is_alive ловил наш класс."""
+
+    class FakePsutil:
+        class Error(Exception):
+            pass
+
+    class _FakeProc:
+        def __init__(self, ct):
+            self._ct = ct
+
+        def create_time(self):
+            return self._ct
+
+    def _process(pid):
+        if raise_error:
+            raise FakePsutil.Error("no such process")
+        return _FakeProc(create_time)
+
+    FakePsutil.Process = staticmethod(_process)
+    monkeypatch.setitem(sys.modules, "psutil", FakePsutil())
+    return FakePsutil
+
+
+def test_default_is_alive_matching_start_time_is_alive(monkeypatch):
+    # ТЗ v0.4.4 T-3: create_time совпадает с processStartTimeUtc (±1.5 c) — жив
+    expected = _parse_utc("2026-11-08T12:34:56.7890123Z")
+    _install_fake_psutil(monkeypatch, create_time=expected + 0.5)
+    entry = {"pid": 4242, "processStartTimeUtc": "2026-11-08T12:34:56.7890123Z"}
+    assert _default_is_alive(entry) is True
+
+
+def test_default_is_alive_different_start_time_is_dead(monkeypatch):
+    # ТЗ v0.4.4 T-3: другой запуск процесса (перезапуск, pid переиспользован) — мёртв
+    _install_fake_psutil(monkeypatch, create_time=_parse_utc("2026-11-08T12:34:56.7890123Z") + 60)
+    entry = {"pid": 4242, "processStartTimeUtc": "2026-11-08T12:34:56.7890123Z"}
+    assert _default_is_alive(entry) is False
+
+
+def test_default_is_alive_psutil_error_and_bad_entry_are_dead(monkeypatch):
+    # ТЗ v0.4.4 T-3: psutil.Error (процесс не найден) и битая запись → не жив
+    _install_fake_psutil(monkeypatch, raise_error=True)
+    entry = {"pid": 4242, "processStartTimeUtc": "2026-11-08T12:34:56.7890123Z"}
+    assert _default_is_alive(entry) is False
+    assert _default_is_alive({"pid": 4242}) is False  # нет processStartTimeUtc
+
+
+# ── ТЗ v0.4.4 T-3: resolve_pipe_name с числовым pid ────────────────────────────────────────────────────
+
+
+def test_resolve_pipe_name_numeric_pid_registry_and_fallback():
+    # ТЗ v0.4.4 T-3: --pipe "4242": в реестре — полное имя из записи живого
+    # экземпляра; вне реестра — имя по формату моста
+    with tempfile.TemporaryDirectory() as directory:
+        write_entry(directory, 4242)
+        assert resolve_pipe_name("4242", {}, directory, lambda e: True) == \
+            "Topomatic.RoburMcpBridge.4242.v1"
+    assert resolve_pipe_name(
+        "4242", {}, os.path.join(tempfile.gettempdir(), "no_such_robur_registry_dir"), lambda e: True
+    ) == "Topomatic.RoburMcpBridge.4242.v1"
+
+
+# ── ТЗ v0.4.4 T-3: конверт запроса — async/jobId/timeoutMs ─────────────────────────────────────────────
+
+
+def test_call_passes_async_job_id_and_timeout_ms_in_payload():
+    pipe = ScriptedPipe()
+    pipe.call("job_status", job_id="abc123", timeout_ms=5000)
+    request = pipe.request()
+    assert request["jobId"] == "abc123"
+    assert request["timeoutMs"] == 5000
+    assert "async" not in request
+
+    pipe2 = ScriptedPipe()
+    pipe2.call("execute", uid="cmd", async_=True, timeout_ms=60000)
+    request2 = pipe2.request()
+    assert request2["async"] is True
+    assert request2["timeoutMs"] == 60000
+    assert "jobId" not in request2
+
+
+# ── ТЗ v0.4.4 T-3: исчерпание deadline при повторных PipeWriteError ────────────────────────────────────
+
+
+def test_repeated_write_errors_exhaust_deadline_into_unavailable():
+    # Каждый PipeWriteError — reconnect; после исчерпания connect-deadline —
+    # BridgeUnavailable (а не бесконечный цикл)
+    pipe = ScriptedPipe(writes=["fail"] * 100)
+    with pytest.raises(BridgeUnavailable):
+        pipe.call("ping")
+    assert pipe.t >= pipe.connect_timeout
+    assert pipe.write_calls >= 2  # было несколько попыток, не одна
+
+
+# ── ТЗ v0.4.4 M-6: read_timeout=0.0 валиден ────────────────────────────────────────────────────────────
+
+
+def test_read_timeout_zero_is_passed_through_not_defaulted():
+    # M-6: `or` подменял 0.0 дефолтом; теперь 0.0 доходит до _read_message
+    seen = {}
+
+    class ZeroReadPipe(ScriptedPipe):
+        def _read_message(self, handle, timeout):
+            seen["timeout"] = timeout
+            return ok_message(self.request())
+
+    pipe = ZeroReadPipe()
+    pipe.call("ping", read_timeout=0.0)
+    assert seen["timeout"] == 0.0
 
 
 # ── разбор ответа ──────────────────────────────────────────────────────────────────────────────────────

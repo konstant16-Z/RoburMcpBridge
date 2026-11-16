@@ -1,4 +1,4 @@
-# PROTOCOL.md — Pipe-протокол RoburMcpBridge V1 (v0.3.6)
+# PROTOCOL.md — Pipe-протокол RoburMcpBridge V1 (v0.4.4)
 
 Внутренний протокол между внешним Python MCP-сервером (`robur_mcp`) и C#-плагином
 `RoburMcpBridge` внутри запущенного Robur. Транспорт — Named Pipe в режиме
@@ -9,12 +9,16 @@
 Имя пайпа: `Topomatic.RoburMcpBridge.<pid>.v1` — по экземпляру процесса Robur.
 Обнаружение: реестр `%LOCALAPPDATA%\Topomatic\RoburMcpBridge\instances\<pid>.json`
 (публикуется ПОСЛЕ создания пайпа; `processStartTimeUtc` защищает от переиспользования PID).
+Ограничение (v0.4.4 L-1, Won't fix): сравнение времени старта не учитывает DST fall-back —
+в час осеннего перевода часов (1 раз в год) живой экземпляр может быть ошибочно отвергнут
+как переиспользованный PID; обход — перезапуск Robur; P/Invoke `GetProcessTimes` — кандидат
+в v0.4.5 при необходимости.
 
 > Все нижеописанные инструменты используют `Plugins.Execute(uid, args)`,
 > а не UI-команды. Ограничения редакции Robur (например, блокировка
 > штатного UI-экспорта в edu) на MCP-инструменты не распространяются.
 
-## Запрос (JSON, все поля обязательны — Б8)
+## Запрос (JSON; обязательны protocolVersion, requestId, action — остальное по action, Б8/L-15)
 
 ```json
 {
@@ -30,8 +34,16 @@
 }
 ```
 
+* **Обязательные для всех action**: `protocolVersion`, `requestId`, `action`.
+  Остальные поля зависят от action или опциональны (`uid`/`args` — execute;
+  `jobId` — job_status; `async`/`timeoutMs`/`diagnostic` — опциональны).
+  Заголовок «все поля обязательны» относился к разбору корня запроса, а не к каждому полю.
 * `protocolVersion` — обязателен, целое; несовпадение → `PROTOCOL_VERSION_MISMATCH`.
-* `requestId` — обязателен, непустая строка; возвращается в ответе.
+* `requestId` — обязателен, непустая строка; возвращается в ответе. Семантика
+  `requestId: null`: сервер допускает его ТОЛЬКО в error-ответах на неразобранные
+  запросы (`INVALID_JSON`, `FRAME_TOO_LARGE`, а также `BAD_REQUEST` до валидации
+  requestId). Клиент `PipeBridgeClient` всегда шлёт `requestId` и считает
+  `BAD_REQUEST` с `requestId: null` сбоем сервера (`BridgeProtocolError`).
 * `args` — только `null/bool/string/int/long/double/decimal`; вложенные объекты и массивы → `INVALID_ARGS`; максимум `MaxArgs = 64`.
 * `timeoutMs` (только sync execute) — 1000…300000, по умолчанию 60000; создание/открытие проекта — 240000. В async-режиме игнорируется.
 * `async` (только execute, v0.3.6) — опциональный bool, по умолчанию false; см. «Async execute / start-poll».
@@ -69,7 +81,9 @@
 `ping.result.capabilities` (v0.3.9): `ping`, `version`, `list_commands`, `execute`, `job_status`,
 `project_tools`. Это **признаки уровня фич**, а не перечень команд: каталог команд —
 `list_commands` (`source=registry`, с `allowed` по allowlist). Флаг `project_tools` означает,
-что группа `bridge_project_*` доступна; состав и доступность конкретных UID — только через
+что группа `bridge_project_*` доступна **включая `bridge_project_close`** (v0.4.4 L-18:
+код capabilities не фильтрует close отдельно — флаг покрывает все project_* команды);
+состав и доступность конкретных UID — только через
 `list_commands` (аудит v0.3.9 Q2: агент не должен считать project_* недоступными).
 
 ### list_commands (О1) — источник только runtime
@@ -232,7 +246,7 @@
 | `PROJECT_NOT_TRUSTED` | **open/create (v0.3.5/v0.4.0 M3)**: папка/файл вне доверенных хранилищ (`FileManager.HasDrive`); применён и к `bridge_project_open` |
 | `ITEM_NOT_FOUND` | **project_* tools (v0.3.9)**: `activate_item`/`create_model`/`create_folder` — аргумент не разрешился ни в pathid, ни в имя узла |
 | `ITEM_AMBIGUOUS` | **project_* tools (v0.3.9/v0.4.0 H1)**: аргумент-имя совпал у нескольких узлов дерева — использовать pathid из `bridge_project_list_models` (ветка достижима: поиск возвращает null при >1 совпадений) |
-| `ACTIVATE_FAILED` | **`bridge_project_activate_item` (v0.4.0 M5)**: `activate` вернул false, а fallback `open` не подтвердил активацию |
+| `ACTIVATE_FAILED` | **`bridge_project_activate_item` (v0.4.0 M5)**: `activate` вернул false, а fallback `open` не подтвердил активацию; с v0.4.4 (L-19) — ВСЕГДА ошибка при неподтверждённой активации (раньше возвращался ok с `activated:false, via:"opened"`; модель могла быть открыта — проверять через `list_models`) |
 | `SAVE_FAILED` | **`bridge_project_save` (v0.3.9)**: `ModelProject.Save()` бросил (в т.ч. `NotImplementedException` для Temporary-проектов) или вернул false (v0.4.0 L2) |
 | `MODEL_CREATE_FAILED` | **project_* tools (v0.3.9)**: `mkitem` вернул null — молчаливый отказ лицензии или незарегистрированный редактор модели (см. ApiNotes/pitfalls.md §4) |
 | `UI_BUSY` | **v0.4.0 M9**: `list_commands` при занятом/недоступном UI-потоке — точный код вместо «пустого каталога». **Расширение v0.4.1 M-11**: `create_model`/`create_folder` при `TransactionManager.ActionIsExecuting` (гонка с UI-Undo) — повторить через короткий интервал |
@@ -246,7 +260,7 @@
 | `BRIDGE_UNAVAILABLE` | UI-поток/PluginManager недоступны |
 | `BRIDGE_BUSY` | второй `execute` при незавершённом предыдущем (sync; в async-режиме не используется) |
 | `JOB_NOT_FOUND` | `job_status` с неизвестным или протухшим jobId (v0.3.6; TTL — 60 мин после завершения) |
-| `RESULT_SERIALIZATION_FAILED` | результат не сериализуется (Б6); команда реально выполнилась |
+| `RESULT_SERIALIZATION_FAILED` | результат не сериализуется (Б6); команда реально выполнилась; для `job_status` — `requestId` и `executionState` сохраняются в failure-ответе (v0.4.4 M-1: переполнение `MaxJsonLength` больше не даёт `INTERNAL_ERROR` с `requestId: null`) |
 | `INTERNAL_ERROR` | всё остальное (сообщение обезличено) |
 
 Классификация (Б4) — строго по типу исключения с обходом базовых типов; проверок
@@ -262,7 +276,9 @@
   создаёт второй проект. После `TIMED_OUT_RUNNING`/`BridgeOutcomeUnknown` НЕ повторять —
   проверять факт создания по файлу проекта или `robur_bridge_status`.
 * **Конвенция подпапки проекта (v0.4.1, коррекция 3.6):** проект создаётся в
-  `<folder>/<sanitizedName>/<sanitizedName>.rbprojx`; имя санитизируется (недопустимые
+  `<folder>/<sanitizedName>/<sanitizedName>.rbprojx`; (v0.4.4 L-7) расширение
+  `.rbprojx` захардкожено в create/open — ограничение headless-режима: мост создаёт
+  и открывает только rbproj-проекты, road/rail-проекты — из UI Robur; имя санитизируется (недопустимые
   символы → «_», сегменты `.`/`..` и зарезервированные имена Windows → `INVALID_ARGS`,
   хвостовые точки/пробелы → «_»); ответ несёт `requestedName`/`sanitizedName`/`nameChanged`/
   `projectFolder`/`folderExisted`/`backupPath`. Существующая **непустая** подпапка →
@@ -290,7 +306,11 @@
     диалога сохранения: для каждого с `Modified` сначала `Save()` (по умолчанию —
     сохранить; при сбое сохранения проект НЕ закрывается → `SAVE_FAILED` в его записи).
     Ответ: `{closed: <кол-во>, saved, failed, total, projects: [{alias, uri, hadChanges,
-    saved, closed, savedModels, error?}]}`. После закрытия `get_active` → `opened:false`;
+    saved, closed, savedModels, error?}]}`. Поля сохранения (v0.4.4 L-19): `saved` —
+    выполнился ли `Project.Save()` ПРОЕКТА (уровень 1); `savedModels` — сколько
+    изменённых МОДЕЛЕЙ сохранено `node.Save(false)` (уровень 2); `hadChanges` — были ли
+    изменения на любом уровне (`project.Modified`, сохранённые модели, сбой сохранения
+    модели). После закрытия `get_active` → `opened:false`;
     повтор → `PROJECT_NOT_OPENED`. Сбой Close() у отдельного проекта — `error` в его записи,
     общий статус остаётся ok. Закрывает только ModelProject (rbproj): для non-ModelProject
     (road/rail/culverts/pipes в UI-сеансе) Close() вызывает CanClose() => true и закрывает
@@ -327,3 +347,10 @@
 будет создан второй проект. Правильная реакция: проверить факт создания (файл проекта,
 `robur_bridge_status`) или закрыть окно ленты — вызов вернётся. При живой работе
 пользователя ограничение проявляется редко (98–215 с на создание).
+
+**Механизм 2 (v0.4.4-fix, подтверждён live):** частая причина зависания/диалогов create —
+**ГРЯЗНЫЙ предыдущий проект**: авто-закрытие предыдущего при `CreateProject` показывает
+SaveRequest-диалог (ждёт человека) → create висит до таймаута, в UI висит диалог.
+Митигация — перед новым `create` вызвать `bridge_project_close` (save-by-default:
+сохраняет изменённые модели и проект молча, ProjectList пуст → create без диалогов;
+замер v0.4.4: create 6.7–10 с против 97 с/таймаут при грязном предыдущем).

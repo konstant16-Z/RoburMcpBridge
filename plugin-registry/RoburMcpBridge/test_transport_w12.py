@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""W1–W2 (ТЗ_038 §3.2): юнит-тесты overlapped-транспорта с CancelIo.
+"""W1–W2 (ТЗ_038 §3.2) + T-1/H-3/M-6 (ТЗ_044): юнит-тесты overlapped-транспорта с CancelIo.
 
 Механика (факт по коду, см. комментарий _complete): WriteFile/ReadFile с OVERLAPPED →
 WaitForSingleObject → по таймауту CancelIo → GetOverlappedResult(TRUE) →
@@ -10,77 +10,94 @@ ERROR_OPERATION_ABORTED → операция отменена.
     уйти, исход неизвестен, повтор запрещён (та же семантика, что у
     test_partial_write_is_unknown_outcome_and_never_retried).
   * W2 (read-таймаут с CancelIo) → PipeReadTimeout.
-Тесты не требуют живой трубы: весь win32-слой подменён через monkeypatch.
+  * H-3: после ERROR_IO_PENDING любой сбой завершения записи → PipeWritePartial
+    (outcome unknown, повтор недопустим), не PipeWriteError.
+  * M-6: WAIT_FAILED → явная ошибка (не блокирующий GetOverlappedResult);
+    гонка отмены — операция успела завершиться, байты валидны.
+
+Тесты не требуют живой трубы и НЕ импортируют pywin32 на уровне модуля: стабы
+win32 подменяются в фикстуре через monkeypatch.setitem(sys.modules) (ТЗ v0.4.4 T-1) —
+на не-Windows коллекция pytest не ломается, глобальные sys.modules не мутируются.
 """
 import sys
 import types
 
 import pytest
 
-# ─────────────────────────────────────────────────────────────────────
-# Кроссплатформенные stubs win32: активируются только если pywin32 отсутствует.
-# Все имена, которые monkeypatch'ат тест/фикстуры, должны существовать ДО теста,
-# иначе monkeypatch.setattr упадёт с AttributeError на dummy-модуле.
-# ─────────────────────────────────────────────────────────────────────
-for _mod_name in ("pywintypes", "win32api", "win32event", "win32file"):
-    if _mod_name in sys.modules:
-        continue
-    try:
-        __import__(_mod_name)
-    except ImportError:
-        sys.modules[_mod_name] = types.ModuleType(_mod_name)
-
-import pywintypes
-import win32api
-import win32event
-import win32file
-
-
-def _install_win32_stubs():
-    """Заполнить dummy-атрибуты, которых может не быть без pywin32.
-    На Windows-с-pywin32 функция ничего не делает (hasattr == True)."""
-    # pywintypes.error(winerror, funcname, strerror) — класс исключения
-    if not hasattr(pywintypes, "error"):
-        class _PyWinError(Exception):
-            def __init__(self, winerror, funcname="", strerror=""):
-                self.winerror = winerror
-                self.strerror = strerror
-                super().__init__(winerror, funcname, strerror)
-        pywintypes.error = _PyWinError
-
-    # pywintypes.OVERLAPPED() — фикстура overlapped_env подменяет через monkeypatch;
-    # здесь нужен только атрибут, чтобы monkeypatch.setattr не упал.
-    if not hasattr(pywintypes, "OVERLAPPED"):
-        pywintypes.OVERLAPPED = type("OVERLAPPED", (), {})
-
-    if not hasattr(win32api, "CloseHandle"):
-        win32api.CloseHandle = lambda handle: None
-
-    if not hasattr(win32event, "CreateEvent"):
-        win32event.CreateEvent = lambda *args, **kwargs: object()
-    if not hasattr(win32event, "WaitForSingleObject"):
-        win32event.WaitForSingleObject = lambda event, ms: win32event.WAIT_TIMEOUT
-    if not hasattr(win32event, "WAIT_TIMEOUT"):
-        win32event.WAIT_TIMEOUT = 258  # 0x00000102
-
-    if not hasattr(win32file, "WriteFile"):
-        win32file.WriteFile = lambda *args, **kwargs: (None, 0)
-    if not hasattr(win32file, "ReadFile"):
-        win32file.ReadFile = lambda *args, **kwargs: (None, b"")
-    if not hasattr(win32file, "CancelIo"):
-        win32file.CancelIo = lambda handle: None
-    if not hasattr(win32file, "GetOverlappedResult"):
-        win32file.GetOverlappedResult = lambda *args, **kwargs: 0
-    if not hasattr(win32file, "AllocateReadBuffer"):
-        win32file.AllocateReadBuffer = lambda size: bytearray(size)
-
-
-_install_win32_stubs()
-
-from robur_mcp.bridge_client import PipeBridgeClient, PipeReadTimeout, PipeWritePartial
+from robur_mcp.bridge_client import (
+    PipeBridgeClient,
+    PipeReadTimeout,
+    PipeWriteError,
+    PipeWritePartial,
+)
 
 ERROR_IO_PENDING = 997
 ERROR_OPERATION_ABORTED = 995
+ERROR_BROKEN_PIPE = 232
+WAIT_TIMEOUT = 0x00000102
+WAIT_FAILED = 0xFFFFFFFF
+
+
+class _PyWinError(Exception):
+    """Стаб pywintypes.error(winerror, funcname, strerror)."""
+
+    def __init__(self, winerror, funcname="", strerror=""):
+        self.winerror = winerror
+        self.funcname = funcname
+        self.strerror = strerror
+        super().__init__(winerror, funcname, strerror)
+
+
+class _Overlapped:
+    def __init__(self):
+        self.hEvent = None
+
+
+def _make_win32_modules():
+    """Стабы модулей pywin32. Заглушки в каждом модуле конкретный тест заменяет
+    через monkeypatch.setattr; фикстура ставит сами модули в sys.modules —
+    bridge_client импортирует их по месту вызова."""
+    pywintypes = types.ModuleType("pywintypes")
+    pywintypes.error = _PyWinError
+    pywintypes.OVERLAPPED = _Overlapped
+
+    win32api = types.ModuleType("win32api")
+    win32api.CloseHandle = lambda handle: None
+    win32api.GetLastError = lambda: 6  # ERROR_INVALID_HANDLE
+
+    win32event = types.ModuleType("win32event")
+    win32event.WAIT_TIMEOUT = WAIT_TIMEOUT
+    win32event.WAIT_FAILED = WAIT_FAILED
+    win32event.CreateEvent = lambda *args, **kwargs: object()
+    win32event.WaitForSingleObject = lambda event, ms: WAIT_TIMEOUT
+
+    win32file = types.ModuleType("win32file")
+    win32file.WriteFile = lambda *args, **kwargs: (None, 0)
+    win32file.ReadFile = lambda *args, **kwargs: (None, b"")
+    win32file.CancelIo = lambda handle: None
+    win32file.GetOverlappedResult = lambda *args, **kwargs: 0
+    win32file.AllocateReadBuffer = lambda size: bytearray(size)
+
+    win32pipe = types.ModuleType("win32pipe")
+
+    return {
+        "pywintypes": pywintypes,
+        "win32api": win32api,
+        "win32event": win32event,
+        "win32file": win32file,
+        "win32pipe": win32pipe,
+    }
+
+
+@pytest.fixture
+def win32_env(monkeypatch):
+    """ТЗ v0.4.4 T-1: подмена pywintypes/win32api/win32event/win32file/win32pipe
+    через monkeypatch.setitem(sys.modules) — восстанавливается после теста,
+    без top-level импортов и без глобальной мутации sys.modules."""
+    mods = _make_win32_modules()
+    for name, module in mods.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return mods
 
 
 @pytest.fixture
@@ -93,66 +110,165 @@ def client():
     )
 
 
-@pytest.fixture
-def overlapped_env(monkeypatch):
-    """Подменяет CreateEvent/OVERLAPPED/CloseHandle: без реальных дескрипторов."""
-    monkeypatch.setattr(win32event, "CreateEvent", lambda *a, **k: object())
-    monkeypatch.setattr(pywintypes, "OVERLAPPED", lambda: type("Ov", (), {})())
-    monkeypatch.setattr(win32api, "CloseHandle", lambda h: None)
+def _pending(funcname):
+    """WriteFile/ReadFile, который уходит в ERROR_IO_PENDING."""
+    def fake(handle, data_or_buffer, overlapped):
+        raise _PyWinError(ERROR_IO_PENDING, funcname, "overlapped pending")
+    return fake
 
 
-def test_write_cancel_io_timeout_raises_pipe_write_partial(client, monkeypatch, overlapped_env):
-    """W1: WriteFile → ERROR_IO_PENDING → Wait(1.0) таймаут → CancelIo →
-    GetOverlappedResult(TRUE) → ERROR_OPERATION_ABORTED → PipeWritePartial
-    (исход неизвестен: байты могли уйти; повтор запрещён)."""
-    # WriteFile ушёл в pending
+def test_write_cancel_io_timeout_raises_pipe_write_partial(client, win32_env, monkeypatch):
+    """W1 (ТЗ v0.4.4 T-1): WriteFile → ERROR_IO_PENDING → Wait → таймаут →
+    строгий порядок CancelIo → GetOverlappedResult(TRUE) → CloseHandle;
+    wait=True и hEvent проверяются; итог — PipeWritePartial (исход неизвестен)."""
+    pywintypes = win32_env["pywintypes"]
+    win32api = win32_env["win32api"]
+    win32event = win32_env["win32event"]
+    win32file = win32_env["win32file"]
+
+    events = []
+    fake_event = object()
+
+    monkeypatch.setattr(win32event, "CreateEvent", lambda *a, **k: fake_event)
     monkeypatch.setattr(
-        win32file, "WriteFile",
-        lambda handle, data, overlapped: (_ for _ in ()).throw(
-            pywintypes.error(ERROR_IO_PENDING, "WriteFile", "overlapped pending")))
-    # ядро не сигнализирует за write_timeout
-    monkeypatch.setattr(win32event, "WaitForSingleObject",
-                        lambda ev, ms: win32event.WAIT_TIMEOUT)
-    cancelled = []
+        win32event, "WaitForSingleObject", lambda ev, ms: win32event.WAIT_TIMEOUT)
+    monkeypatch.setattr(win32file, "WriteFile", _pending("WriteFile"))
+    monkeypatch.setattr(win32file, "CancelIo", lambda h: events.append("CancelIo"))
 
-    def fake_cancel_io(handle):
-        cancelled.append(handle)
+    def fake_get_overlapped(handle, overlapped, wait):
+        assert wait is True, "отмена дожидается завершения (GetOverlappedResult(TRUE))"
+        assert getattr(overlapped, "hEvent", None) is fake_event, "hEvent — событие операции"
+        events.append("GetOverlappedResult")
+        raise pywintypes.error(ERROR_OPERATION_ABORTED, "GetOverlappedResult", "aborted")
 
-    monkeypatch.setattr(win32file, "CancelIo", fake_cancel_io)
-    monkeypatch.setattr(
-        win32file, "GetOverlappedResult",
-        lambda handle, overlapped, wait: (_ for _ in ()).throw(
-            pywintypes.error(ERROR_OPERATION_ABORTED, "GetOverlappedResult", "aborted")))
+    monkeypatch.setattr(win32file, "GetOverlappedResult", fake_get_overlapped)
+    monkeypatch.setattr(win32api, "CloseHandle", lambda h: events.append("CloseHandle"))
 
     with pytest.raises(PipeWritePartial, match="write timed out"):
         client._write(object(), b"test data")
 
-    assert len(cancelled) == 1, "CancelIo должен быть вызван ровно один раз"
+    assert events == ["CancelIo", "GetOverlappedResult", "CloseHandle"]
 
 
-def test_read_cancel_io_timeout_raises_pipe_read_timeout(client, monkeypatch, overlapped_env):
-    """W2: ReadFile → ERROR_IO_PENDING → Wait(1.0) таймаут → CancelIo →
-    GetOverlappedResult(TRUE) → ERROR_OPERATION_ABORTED → PipeReadTimeout
-    (исход неизвестен, повтор безопасен — запрос мог дойти)."""
+def test_read_cancel_io_timeout_raises_pipe_read_timeout(client, win32_env, monkeypatch):
+    """W2 (ТЗ v0.4.4 T-1): ReadFile → ERROR_IO_PENDING → Wait → таймаут →
+    CancelIo → GetOverlappedResult(TRUE) → ERROR_OPERATION_ABORTED → PipeReadTimeout
+    (повтор безопасен — запрос мог дойти)."""
+    pywintypes = win32_env["pywintypes"]
+    win32api = win32_env["win32api"]
+    win32event = win32_env["win32event"]
+    win32file = win32_env["win32file"]
+
+    events = []
+    fake_event = object()
+
+    monkeypatch.setattr(win32event, "CreateEvent", lambda *a, **k: fake_event)
+    monkeypatch.setattr(
+        win32event, "WaitForSingleObject", lambda ev, ms: win32event.WAIT_TIMEOUT)
     monkeypatch.setattr(win32file, "AllocateReadBuffer", lambda n: bytearray(n))
-    monkeypatch.setattr(
-        win32file, "ReadFile",
-        lambda handle, buffer, overlapped: (_ for _ in ()).throw(
-            pywintypes.error(ERROR_IO_PENDING, "ReadFile", "overlapped pending")))
-    monkeypatch.setattr(win32event, "WaitForSingleObject",
-                        lambda ev, ms: win32event.WAIT_TIMEOUT)
-    cancelled = []
+    monkeypatch.setattr(win32file, "ReadFile", _pending("ReadFile"))
+    monkeypatch.setattr(win32file, "CancelIo", lambda h: events.append("CancelIo"))
 
-    def fake_cancel_io(handle):
-        cancelled.append(handle)
+    def fake_get_overlapped(handle, overlapped, wait):
+        assert wait is True
+        assert getattr(overlapped, "hEvent", None) is fake_event
+        events.append("GetOverlappedResult")
+        raise pywintypes.error(ERROR_OPERATION_ABORTED, "GetOverlappedResult", "aborted")
 
-    monkeypatch.setattr(win32file, "CancelIo", fake_cancel_io)
-    monkeypatch.setattr(
-        win32file, "GetOverlappedResult",
-        lambda handle, overlapped, wait: (_ for _ in ()).throw(
-            pywintypes.error(ERROR_OPERATION_ABORTED, "GetOverlappedResult", "aborted")))
+    monkeypatch.setattr(win32file, "GetOverlappedResult", fake_get_overlapped)
+    monkeypatch.setattr(win32api, "CloseHandle", lambda h: events.append("CloseHandle"))
 
     with pytest.raises(PipeReadTimeout):
         client._read_message(object(), 1.0)
 
-    assert len(cancelled) == 1, "CancelIo должен быть вызван ровно один раз"
+    assert events == ["CancelIo", "GetOverlappedResult", "CloseHandle"]
+
+
+def test_write_error_after_io_pending_raises_partial(client, win32_env, monkeypatch):
+    """H-3 (ТЗ v0.4.4): после ERROR_IO_PENDING запрос уже у ядра — сбой завершения
+    записи (не aborted-гонка) → PipeWritePartial, а не PipeWriteError (исход
+    неизвестен, повтор недопустим)."""
+    pywintypes = win32_env["pywintypes"]
+    win32api = win32_env["win32api"]
+    win32event = win32_env["win32event"]
+    win32file = win32_env["win32file"]
+
+    monkeypatch.setattr(win32file, "WriteFile", _pending("WriteFile"))
+    # операция «завершилась» — но с ошибкой канала
+    monkeypatch.setattr(win32event, "WaitForSingleObject", lambda ev, ms: 0)
+
+    def broken_result(handle, overlapped, wait):
+        assert wait is True
+        raise pywintypes.error(ERROR_BROKEN_PIPE, "GetOverlappedResult", "broken pipe")
+
+    monkeypatch.setattr(win32file, "GetOverlappedResult", broken_result)
+    monkeypatch.setattr(win32api, "CloseHandle", lambda h: None)
+
+    with pytest.raises(PipeWritePartial) as info:
+        client._write(object(), b"payload")
+    # именно Partial — подкласс PipeWriteError, но семантика «исход неизвестен»
+    assert isinstance(info.value, PipeWriteError)
+    assert "232" in str(info.value)
+
+
+def test_wait_failed_raises(client, win32_env, monkeypatch):
+    """M-6 (ТЗ v0.4.4): WAIT_FAILED → явная ошибка (в _write → PipeWritePartial
+    с winerror от GetLastError); блокирующий GetOverlappedResult НЕ вызывается,
+    CancelIo не вызывается."""
+    pywintypes = win32_env["pywintypes"]
+    win32api = win32_env["win32api"]
+    win32event = win32_env["win32event"]
+    win32file = win32_env["win32file"]
+
+    monkeypatch.setattr(win32file, "WriteFile", _pending("WriteFile"))
+    monkeypatch.setattr(
+        win32event, "WaitForSingleObject", lambda ev, ms: win32event.WAIT_FAILED)
+
+    cancelled = []
+    monkeypatch.setattr(win32file, "CancelIo", lambda h: cancelled.append(h))
+
+    def must_not_be_called(*args, **kwargs):
+        raise AssertionError("GetOverlappedResult не должен вызываться при WAIT_FAILED")
+
+    monkeypatch.setattr(win32file, "GetOverlappedResult", must_not_be_called)
+    monkeypatch.setattr(win32api, "CloseHandle", lambda h: None)
+
+    with pytest.raises(PipeWritePartial, match="6"):  # 6 = ERROR_INVALID_HANDLE от GetLastError
+        client._write(object(), b"payload")
+    assert cancelled == []
+
+
+def test_cancel_io_race_returns_bytes(client, win32_env, monkeypatch):
+    """M-6 (ТЗ v0.4.4): гонка отмены — операция успела завершиться между CancelIo и
+    GetOverlappedResult: байты валидны. Write — успешна без исключения;
+    Read — возвращает полученные байты."""
+    pywintypes = win32_env["pywintypes"]
+    win32api = win32_env["win32api"]
+    win32event = win32_env["win32event"]
+    win32file = win32_env["win32file"]
+
+    monkeypatch.setattr(
+        win32event, "WaitForSingleObject", lambda ev, ms: win32event.WAIT_TIMEOUT)
+    monkeypatch.setattr(win32file, "WriteFile", _pending("WriteFile"))
+
+    cancelled = []
+    monkeypatch.setattr(win32file, "CancelIo", lambda h: cancelled.append(h))
+
+    # ядро успело завершить запись ДО отмены: GetOverlappedResult вернёт число байт
+    monkeypatch.setattr(
+        win32file, "GetOverlappedResult",
+        lambda handle, overlapped, wait: len(b"race bytes") if wait else 0)
+    monkeypatch.setattr(win32api, "CloseHandle", lambda h: None)
+
+    client._write(object(), b"race bytes")  # не бросает
+    assert len(cancelled) == 1, "CancelIo вызван один раз перед гонкой"
+
+    # read-вариант той же гонки
+    buffer = bytearray(64)
+    monkeypatch.setattr(win32file, "AllocateReadBuffer", lambda n: buffer)
+    monkeypatch.setattr(win32file, "ReadFile", _pending("ReadFile"))
+    monkeypatch.setattr(
+        win32file, "GetOverlappedResult", lambda handle, overlapped, wait: 10)
+
+    data = client._read_message(object(), 1.0)
+    assert data == bytes(buffer[:10])

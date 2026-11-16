@@ -58,7 +58,8 @@ INSTRUCTIONS = (
     "finished jobs are kept for 60 minutes. "
     "If robur_job_status reports state=RUNNING with elapsedMs > 120000 for bridge_project_create, the "
     "operation may be blocked by a Robur edu UI dialog (Form2). Do NOT retry the create command. Check "
-    "whether <name>.rbprojx exists in defaultProjectDirectory (from bridge_env). If the file exists, "
+    "whether <defaultProjectDirectory>/<sanitizedName>/<sanitizedName>.rbprojx exists "
+    "(defaultProjectDirectory from bridge_env, sanitizedName from the create response). If the file exists, "
     "verify that the project is actually open and accessible in Robur before treating the operation as "
     "completed; if this cannot be verified, report an uncertain outcome and do not retry automatically. "
     "If state=QUEUED with elapsedMs > 60000, the UI thread may be busy with another command or a modal "
@@ -360,7 +361,7 @@ def build_server(bridge: BridgeClient) -> MCPServer:
             ),
         ],
     ) -> dict[str, Any]:
-        """Makes a project tree item current. Plan models (road/rail/dtm): opens the item and switches the plan-window layer (planLayerActivated=true) so model-specific tools see it. Drawings and other document models: their editor window is brought to front (editorWindowActivated=true) — headless plan-layer activation does not apply to them. Changes the active context. Response fields: newlyOpened — the item was opened by this call; isOpen — the item is open now (after activation)."""
+        """Makes a project tree item current. Plan models (road/rail/dtm): opens the item and switches the plan-window layer (planLayerActivated=true) so model-specific tools see it. Drawings and other document models: their editor window is brought to front (editorWindowActivated=true) — headless plan-layer activation does not apply to them. Changes the active context. Response fields: newlyOpened — the item was opened by this call; isOpen — the item is open now (after activation). Error: ACTIVATE_FAILED when neither activation path was confirmed (the item may still have been opened — check isOpen semantics via robur_list_models)."""
 
         target = (pathid_or_name or "").strip()
         if not target:
@@ -411,8 +412,8 @@ def build_server(bridge: BridgeClient) -> MCPServer:
             str,
             Field(
                 description=(
-                    "Model type for the new node: 'dtm' (terrain surface) or 'application/dwg' (drawing), "
-                    "or a model type already present in the project tree. Unknown types are rejected "
+                    "Model type for the new node: 'dtm' (terrain surface) or 'application/dwg' (drawing). "
+                    "Unknown types are rejected "
                     "(INVALID_ARGS); a null result means a failed license check (MODEL_CREATE_FAILED)."
                 )
             ),

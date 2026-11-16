@@ -1,8 +1,9 @@
-// RoburMcpBridge — Module.cs (v0.4.3; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
+// RoburMcpBridge — Module.cs (v0.4.4; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using Topomatic.ApplicationPlatform;
 using Topomatic.ApplicationPlatform.Core;
 using Topomatic.ApplicationPlatform.Plugins;
@@ -168,7 +169,7 @@ namespace RoburMcpBridge
                     " — add the folder as a storage (Сервис → Настройка → Файлы) or move the project");
             }
 
-            Project project = host.Plugins.Execute("openfile", new object[] { ProjectArgs.ToLocalUri(fullPath) }) as Project;
+            Project project = host.Plugins.Execute("openfile", new object[] { locationUri }) as Project;
             if (project == null)
             {
                 // ТЗ v0.4.0 M4: null от openfile — не «ok, opened:false», а точный код.
@@ -232,6 +233,14 @@ namespace RoburMcpBridge
             if (string.IsNullOrWhiteSpace(folder))
             {
                 folder = host.DefaultProjectDirectory;
+            }
+
+            // ТЗ v0.4.4 L-8: null/пустой DefaultProjectDirectory — Path.GetFullPath(null+…)
+            // бросил бы ArgumentException до наших структурированных кодов
+            if (string.IsNullOrWhiteSpace(folder))
+            {
+                return ProjectArgs.ProjectError(
+                    "BRIDGE_UNAVAILABLE", "default project directory is not configured");
             }
 
             // Шаблон обязателен: путь CreateProject(null, ...) (пустой проект)
@@ -662,6 +671,17 @@ namespace RoburMcpBridge
                 isOpen = newlyOpened;
             }
 
+            // ТЗ v0.4.4 L-19: ни план-слой, ни окно редактора не подтвердили активацию —
+            // ACTIVATE_FAILED по действующему контракту PROTOCOL.md (M5), а не ok с
+            // via: "opened" (модель может быть открыта, но активация не подтвердилась).
+            if (!activated)
+            {
+                return ProjectArgs.ProjectError(
+                    "ACTIVATE_FAILED",
+                    "activation was not confirmed for: " + arg +
+                    " (newlyOpened=" + newlyOpened + ", isOpen=" + isOpen + ")");
+            }
+
             return new Dictionary<string, object>
             {
                 { "status", "ok" },
@@ -698,7 +718,8 @@ namespace RoburMcpBridge
             IApplicationHost host = ApplicationHost.Current;
             if (host == null || host.ProjectList == null)
             {
-                throw new InvalidOperationException("application host is not available");
+                // ТЗ v0.4.4 H-2: BridgeUnavailableException при host == null
+                throw new BridgeUnavailableException("application host is not available");
             }
 
             // Снимок открытых проектов: закрытие мутирует ProjectList — итерируем копию
@@ -720,7 +741,21 @@ namespace RoburMcpBridge
                     "PROJECT_CLOSE_FAILED", "cannot enumerate open projects: " + ex.Message);
             }
 
-            if (open.Count == 0)
+            return CloseProjectsCore(open);
+        }
+
+        /// <summary>
+        /// ТЗ v0.4.4 H-2: логика close-all вынесена из ProjectCloseCore для unit-тестирования
+        /// вне процесса Robur (FakeModelProject : ModelProject + FakeHost : IApplicationHost —
+        /// ctor Project(string) требует ApplicationHost.CreateProjectImp).
+        /// </summary>
+        internal static Dictionary<string, object> CloseProjectsCore(IEnumerable<Project> openProjects)
+        {
+            List<Project> snapshot = openProjects != null
+                ? openProjects.Where(p => p != null).ToList()
+                : new List<Project>();
+
+            if (snapshot.Count == 0)
             {
                 return ProjectArgs.ProjectError(
                     "PROJECT_NOT_OPENED",
@@ -733,7 +768,7 @@ namespace RoburMcpBridge
             int failedCount = 0;
             Stopwatch watch = Stopwatch.StartNew();
 
-            foreach (Project p in open)
+            foreach (Project p in snapshot)
             {
                 string alias = null;
                 string uri = null;
@@ -765,13 +800,13 @@ namespace RoburMcpBridge
                     {
                     }
                 }
-                entry["hadChanges"] = hadChanges;
 
                 // ТЗ v0.4.3 Правка A: non-ModelProject не закрываем — нет безопасного
                 // save-пути (base Project.CanClose() => true, Class285.Close() закрывает
                 // без сохранения — декомпиляция Topomatic.Robur).
                 if (mp == null)
                 {
+                    entry["hadChanges"] = false;
                     entry["savedModels"] = 0;
                     entry["saved"] = false;
                     entry["closed"] = false;
@@ -788,49 +823,66 @@ namespace RoburMcpBridge
                 // каждую изменённую модель до закрытия. node.Save(false) — асинхронный
                 // IAsyncResult; завершение ожидаем через project.Save() ниже.
                 int savedModels = 0;
-                if (mp != null)
+                bool modelSaveFailed = false;
+                string modelSaveError = null;
+                try
                 {
-                    try
+                    foreach (IProjectModel node in ProjectArgs.GetRegistryModels(mp))
                     {
-                        foreach (IProjectModel node in ProjectArgs.GetRegistryModels(mp))
+                        bool nodeModified = false;
+                        try
                         {
-                            bool nodeModified = false;
-                            try
-                            {
-                                nodeModified = node.Modified;
-                            }
-                            catch
-                            {
-                            }
+                            nodeModified = node.Modified;
+                        }
+                        catch
+                        {
+                        }
 
-                            if (!nodeModified)
-                            {
-                                continue;
-                            }
+                        if (!nodeModified)
+                        {
+                            continue;
+                        }
 
-                            try
-                            {
-                                node.Save(false);
-                                savedModels++;
-                                BridgeLog.Info("bridge_project_close: modified model saved: " +
-                                    (node.Uri != null ? node.Uri.AsAbsoluteUri : "?"));
-                            }
-                            catch (Exception ex)
-                            {
-                                // Сбой сохранения модели — SaveRequest-диалог при закрытии
-                                // неизбежен; журналируем и продолжаем
-                                BridgeLog.Warn("bridge_project_close: model save failed: " + ex.Message);
-                            }
+                        try
+                        {
+                            node.Save(false);
+                            savedModels++;
+                            BridgeLog.Info("bridge_project_close: modified model saved: " +
+                                (node.Uri != null ? node.Uri.AsAbsoluteUri : "?"));
+                        }
+                        catch (Exception ex)
+                        {
+                            // ТЗ v0.4.4 H-2: сбой сохранения модели — НЕ доходим до Close()
+                            // (SaveRequest-диалог/потеря данных при закрытии)
+                            modelSaveFailed = true;
+                            modelSaveError = ex.Message;
+                            break;
                         }
                     }
-                    catch (Exception ex)
-                    {
-                        BridgeLog.Warn("bridge_project_close: model walk failed: " + ex.Message);
-                    }
                 }
+                catch (Exception ex)
+                {
+                    BridgeLog.Warn("bridge_project_close: model walk failed: " + ex.Message);
+                }
+
+                // ТЗ v0.4.4 H-2: anyChanges фиксируется ДО веток continue
+                bool anyChanges = hadChanges || savedModels > 0 || modelSaveFailed;
+                entry["hadChanges"] = anyChanges;
+                // v0.4.4-fix #1: savedModels в каждой записи (иначе у не-закрытых проектов
+                // поле отсутствует, а у закрытых было только в части веток)
                 entry["savedModels"] = savedModels;
 
-                if (hadChanges)
+                if (modelSaveFailed)
+                {
+                    entry["saved"] = false;
+                    entry["closed"] = false;
+                    entry["error"] = "SAVE_FAILED: " + modelSaveError;
+                    projects.Add(entry);
+                    failedCount++;
+                    continue;
+                }
+
+                if (anyChanges)
                 {
                     // ПОСЛЕДНИМ: project.Save() ставит Modified=false — Close()/SaveRequest
                     // проходит молча (Модели уже сохранены выше)
@@ -878,7 +930,6 @@ namespace RoburMcpBridge
                     {
                         entry["closed"] = false;
                         entry["error"] = "Close() returned false";
-                        projects.Add(entry);
                         failedCount++;
                     }
                 }
@@ -887,15 +938,15 @@ namespace RoburMcpBridge
                     BridgeLog.Warn("bridge_project_close: Close failed for " + uri + ": " + ex.Message);
                     entry["closed"] = false;
                     entry["error"] = ex.Message;
-                    projects.Add(entry);
                     failedCount++;
                 }
 
+                // ТЗ v0.4.4 H-2: ровно один projects.Add в конце итерации
                 projects.Add(entry);
             }
 
             watch.Stop();
-            BridgeLog.Info("bridge_project_close: closed " + closedCount + "/" + open.Count +
+            BridgeLog.Info("bridge_project_close: closed " + closedCount + "/" + snapshot.Count +
                 " (saved " + savedCount + ", failed " + failedCount + ") in " +
                 watch.ElapsedMilliseconds + " ms");
 
@@ -905,7 +956,7 @@ namespace RoburMcpBridge
                 { "closed", closedCount },
                 { "saved", savedCount },
                 { "failed", failedCount },
-                { "total", open.Count },
+                { "total", snapshot.Count },
                 { "projects", projects }
             };
         }
@@ -1059,11 +1110,28 @@ namespace RoburMcpBridge
             {
                 preferredName = DefaultModelName(modelType);
             }
+            else
+            {
+                // ТЗ v0.4.4 M-3: валидация имени элемента ДО добавления расширения
+                string nameErr = ProjectArgs.SanitizeItemName(preferredName, out string cleanName);
+                if (nameErr != null)
+                {
+                    return ProjectArgs.ProjectError("INVALID_ARGS", nameErr);
+                }
+                preferredName = cleanName;
+            }
 
             if (documentExtension.Length > 0 &&
                 !preferredName.EndsWith(documentExtension, StringComparison.OrdinalIgnoreCase))
             {
                 preferredName += documentExtension;
+            }
+
+            // Расширение удлиняет имя: суммарная длина тоже ограничена
+            if (preferredName.Length > BridgeConfig.MaxProjectNameLength)
+            {
+                return ProjectArgs.ProjectError(
+                    "INVALID_ARGS", "name is too long after extension: " + preferredName);
             }
 
             // ТЗ v0.4.0 M8: снимок детей до CreateModel — закрывает окно «хост создал узел
@@ -1207,6 +1275,14 @@ namespace RoburMcpBridge
                 // ТЗ v0.4.0 L4: входная ошибка — INVALID_ARGS, не ArgumentException
                 return ProjectArgs.ProjectError("INVALID_ARGS", "name is required");
             }
+
+            // ТЗ v0.4.4 M-3: валидация имени элемента (папки) до проверок существования
+            string nameErr = ProjectArgs.SanitizeItemName(name, out string cleanName);
+            if (nameErr != null)
+            {
+                return ProjectArgs.ProjectError("INVALID_ARGS", nameErr);
+            }
+            name = cleanName;
 
             IProjectModel parent;
             if (string.IsNullOrWhiteSpace(parentPathid))

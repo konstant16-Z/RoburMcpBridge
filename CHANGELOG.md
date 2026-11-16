@@ -1,6 +1,6 @@
 # Changelog — RoburMcpBridge
 
-Все заметные изменения моста. Полная история — отчёты в [reports/](reports/) (00–31) и
+Все заметные изменения моста. Полная история — отчёты в [reports/](reports/) (00–35) и
 реестры тестов ([plugin-registry/RoburMcpBridge/TESTS.md](plugin-registry/RoburMcpBridge/TESTS.md),
 [TRANSPORT_TESTS.md](plugin-registry/RoburMcpBridge/TRANSPORT_TESTS.md),
 [LIFECYCLE_TESTS.md](plugin-registry/RoburMcpBridge/LIFECYCLE_TESTS.md)).
@@ -80,24 +80,112 @@
 - **L-2**: `Directory.CreateDirectory` → `PROJECT_CREATE_FAILED` с деталями (сбой ФС).
 - **UNC edge**: 4+ ведущих бэкслешей → ровно два; 1 ведущий (rooted) — без изменений.
 
-### Патч по аудиту v0.4.2 (ТЗ v0.4.3-патч, отчёт 33 addendum)
-- **M-1**: reserved-имена с несколькими точками (`CON.tar.gz`, `COM1.a.b`) — base до
-  первой точки (`GetFileNameWithoutExtension` давал «CON.tar» и промахивался).
-- **M-2**: в бюджет санитайзера — ФАКТИЧЕСКИЙ вклад входа (`state.Bytes += byteCount`);
-  много-байтовые строки 32–64K символов больше не недооцениваются (бюджет получал +65536
-  при фактических 80–131 KB).
-- **L-1**: маркер `[Truncated]`/`Truncated=true` — только при РЕАЛЬНОМ усечении по
-  символам (`charLimit < s.Length`); для много-байтовых строк ≤ MaxStringLength данные
-  полны и не помечаются усечёнными.
-- **L-2**: `Directory.CreateDirectory` → `PROJECT_CREATE_FAILED` с деталями (сбой ФС).
-- **UNC edge**: 4+ ведущих бэкслешей → ровно два; 1 ведущий (rooted) — без изменений.
-
 ### Верификация
 Сборка 0/0 (CheckBanners OK); pytest 54 PASSED (+test_activate_item_newly_opened_flag,
 +test_close_project_passes_through); C# unit `ProjectToolsTests` 22/22 (много-байтовые
 строки, IsInsideDirOrEqual, NormalizeClientPath 8+6 кейсов, reserved-многоточечный,
 байтовый бюджет); live edu 16.0.62.12 — A1, struct 46 PASS (H-2 live — Form2-зависим),
 e2e 19/19.
+
+## v0.4.4 (2026-11-16) — аудит v0.4.3 (ТЗ_044, отчёт 35)
+
+### High
+- **H-1**: `ResolveTemplate` — folder-относительные пути с разделителями резолвятся
+  с containment-страховкой: `..\..\evil.zip` и `sub/../evil.zip` (выход за доверенный
+  каталог) → null, `sub/Road.zip` внутри — абсолютный путь.
+- **H-2**: `CloseProjectsCore` вынесен internal static и покрыт unit-тестами вне Robur
+  (`FakeModelProject : ModelProject` + `FakeHost : IApplicationHost` — ctor
+  `Project(string)` требует `ApplicationHost.CreateProjectImp`): ровно один
+  `projects.Add` на итерацию (регрессия двойного Add), `modelSaveFailed` → break
+  (не доходим до Close()), `anyChanges` фиксируется до веток continue;
+  `host == null` → `BridgeUnavailableException`.
+- **H-3**: `bridge_client` — после `ERROR_IO_PENDING` запрос у ядра: ЛЮБОЙ сбой
+  завершения записи → `PipeWritePartial` (outcome unknown, повтор недопустим), не
+  `PipeWriteError` (retry). Попутно пойман реальный баг: `_complete` использовал
+  `win32api.GetLastError()` без `import win32api` — NameError при WAIT_FAILED
+  (изолированные тесты T-1).
+- **H-4**: `SanitizeObjectRecursive` — строки длиннее `MaxStringLength` усекаются ПО
+  СИМВОЛАМ (charLimit) с проверкой суррогатной пары на границе (одинокий высокий
+  суррогат не остаётся — строгий UTF-8 больше не ломается). Контракт M-2 изменён:
+  70K ASCII → len = Bytes = 65547 (65536 + маркер), не 70000.
+
+### Medium
+- **M-1**: `SerializeJobStatus` — State читается ОДИН раз (`Volatile.Read`, раньше 4
+  независимых чтения давали разорванные поля при переходе Queued→Running→Done);
+  сериализация ответа job_status в try/catch → `RESULT_SERIALIZATION_FAILED` с
+  requestId и executionState (переполнение `MaxJsonLength` больше не
+  `INTERNAL_ERROR` с `requestId: null`).
+- **M-2**: `BelongsToDirDirect` — хвостовые `\`/`/` в uri папки снимаются.
+- **M-3**: `SanitizeItemName` для create_model/create_folder: путь-разделители, `:`,
+  reserved-имена, хвостовые точки отклоняются (INVALID_ARGS), не заменяются.
+- **M-4**: бюджет санитайзера — byte[] считается как b64; Array/IList — mid-loop
+  break при исчерпании бюджета; `list_commands` сериализация в try/catch.
+- **M-5**: `Stop()` — Join без lock (lock-inversion), `UnpublishEntry` — гонка
+  bootstrap-потока устранена.
+- **M-6**: `bridge_client` — `WAIT_FAILED` → явная ошибка (не блокирующий
+  `GetOverlappedResult`); гонка CancelIo — операция успела завершиться, байты
+  валидны; `read_timeout=0.0` валиден (`or` подменял его дефолтом).
+- **M-7**: resource leaks — `WindowsIdentity`/`MemoryStream` в using, `Task.Delay`
+  с токеном и linked CTS для timeoutTask.
+
+### Low / docs
+- **L-19**: `bridge_project_activate_item` — активация не подтвердилась (ни план-слой,
+  ни окно) → `ACTIVATE_FAILED` по контракту PROTOCOL M5 (раньше ok с `via: "opened"`).
+- **L-16/L-17**: INSTRUCTIONS — плоский `<name>.rbprojx` убран (подпапка-конвенция);
+  `robur_create_model` — только `dtm`/`application/dwg` в описании.
+- **L-6**: `diagnostic` прокидывается в `BuildErrorResponse` при
+  `INVALID_ARGS`/`TOO_MANY_ARGS`. **L-8**: `DefaultProjectDirectory == null` →
+  `BRIDGE_UNAVAILABLE`. **L-9**: `locationUri` переиспользуется. **L-10**: Trim
+  снимает UTF-8 BOM. **L-11**: `BridgeTrace.Write` под lock.
+- **L-4**: дубль блока «Патч по аудиту v0.4.2» в CHANGELOG удалён. **L-5**: заголовок
+  PROTOCOL.md → v0.4.4. **L-7**: хардкод `.rbprojx` задокументирован. **L-12/L-13**:
+  TESTS.md — M39 REPLACED, M2 = 13 тулзов. **L-14**: TEST_RESULTS.md — актуальные
+  имена пайпа/модуля. **L-15/L-18**: PROTOCOL.md — обязательные поля разделены;
+  `project_tools` покрывает `bridge_project_close`. **L-1**: DST в проверке
+  PID reuse — Won't fix, задокументировано (INSTALL/PROTOCOL).
+
+### Тесты (T-1..T-3)
+- **T-1**: `test_transport_w12.py` переработан — стабы win32 в фикстуре через
+  `monkeypatch.setitem(sys.modules)` (без top-level pywin32; коллекция pytest на
+  не-Windows не ломается), строгий порядок `CancelIo → GetOverlappedResult(TRUE) →
+  CloseHandle` с проверкой `wait=True` и `hEvent`; +3 теста H-3/M-6.
+- **T-2**: `FakeBridge(wrap_in_envelope=True)` — конверт только для sync execute;
+  граничные тесты: `validate_args` напрямую (NaN/Inf — MCP-транспорт приводит их к
+  null до тулзы), >64 args, пустые/пробельные job_id/path/name; проверки возврата
+  данных в project-tools тесте.
+- **T-3**: `delenv` в from_env-тесте; `_default_is_alive` (psutil-стабы: совпадение/
+  разница времени старта, Error); `resolve_pipe_name("4242")` (в реестре и вне);
+  async/jobId/timeoutMs в payload; исчерпание deadline при повторных
+  `PipeWriteError` → `BridgeUnavailable`; `read_timeout=0.0`.
+
+### Патч v0.4.4-fix (ревью финального плана, до коммита)
+
+- **#1** `CloseProjectsCore`: `entry["savedModels"]` в КАЖДОЙ записи ответа (поле
+  отсутствовало в основном пути).
+- **#2** `BelongsToDirDirect`: пустой rest (папка == baseDir) → false — папка не ребёнок
+  самой себе.
+- **#3** Санитайзер IDictionary: бюджет ДО каждой записи + байты ключа в бюджет; контракт
+  N17 уточнён (глобальный бюджет включает сам словарь → Max-1 записей из Max+1).
+- **#4** `SanitizeItemName`: reserved base до первой точки (`CON.tar.gz` → err).
+- **#5** ServerLoopAsync: token-проверки перед `_activePipe = pipe` (dispose+break) и перед
+  `PublishEntry()` (мёртвая запись не публикуется при Stop()).
+- **#10/#6** `ResolveTemplate`: folder-относительная ветка — вариант «+.zip» и `return null`
+  (не проваливаться в cwd-разрешение).
+- Тесты: T-A1 (requestId в failure-ответе job_status, длинный ErrorMessage), T-A3
+  (root-фейк рефлексией по типу IProjectModel + savedModels-проверка), T-A4/T-A5,
+  T-A7 (probe: rethrow_timeout для негативных create, честные SKIP по Form2).
+- Гигиена struct-пробы: close-уборка в конце (проба оставляла грязные проекты — 5
+  SaveRequest-диалогов при закрытии Robur, наблюдение пользователя) + `close_quietly()`
+  перед КАЖДЫМ create. **Находка: первопричина Form2-зависаний create — ГРЯЗНЫЙ
+  предыдущий проект** (авто-закрытие при CreateProject показывает SaveRequest-диалог);
+  с close-перед-create create идёт 6.7–10 с (было 97 с/таймаут), struct-прогон 53/53
+  без единого SKIP. PROTOCOL.md «Механизм 2».
+
+### Верификация
+Сборка 0/0 (CheckBanners OK); C# unit `ProjectToolsTests` **97/97**; pytest **69 PASSED**;
+live edu 16.0.62.12 (финальный раунд v0.4.4-fix DLL): struct **53/53 PASSED** (H-2 v0.4.2
+ok, close-уборка closed=1 + savedModels live), e2e **19/19**; ранее: A1 PASSED (0.4.4), L-6
+live-подтверждён, kill → перезапуск: stale `20940.json` удалён мостом при старте (отчёт 35).
 
 ## v0.4.1 (2026-11-15) — аудит v0.4.0 + 3.6 (ТЗ v0.4.1, отчёт 32)
 

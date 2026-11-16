@@ -10,7 +10,8 @@ from robur_mcp.bridge_client import (
     BridgeRejected,
     BridgeUnavailable,
 )
-from robur_mcp.server import build_server
+from robur_mcp.server import build_server, validate_args
+from mcp.server.mcpserver.exceptions import ToolError
 
 
 @pytest.fixture
@@ -19,15 +20,28 @@ def anyio_backend():
 
 
 class FakeBridge:
-    def __init__(self, handler):
+    def __init__(self, handler, wrap_in_envelope=False):
         self.calls = []
         self.kwargs = []
         self._handler = handler
+        # ТЗ v0.4.4 T-2: мост оборачивает result в конверт ТОЛЬКО для sync execute
+        self.wrap_in_envelope = wrap_in_envelope
 
     def call(self, action, *, uid=None, args=None, diagnostic=False, read_timeout=None, timeout_ms=None, async_=False, job_id=None):
         self.calls.append((action, uid, args))
         self.kwargs.append({"async_": async_, "job_id": job_id, "timeout_ms": timeout_ms})
-        return self._handler(action, uid, args)
+        result = self._handler(action, uid, args)
+        if self.wrap_in_envelope and action == "execute" and not async_:
+            # без мутации исходного словаря: value/valueType/serializationStatus
+            return {
+                **result,
+                "result": {
+                    "value": result.get("result"),
+                    "valueType": type(result.get("result")).__name__,
+                    "serializationStatus": "ok",
+                },
+            }
+        return result
 
 
 def ok(result, state="COMPLETED"):
@@ -124,20 +138,33 @@ async def test_close_project_passes_through():
 
 @pytest.mark.anyio
 async def test_project_tools_pass_uid_and_args():
-    # ТЗ_039 §4: шесть project_* tools — uid и позиционные args совпадают с контрактом §2
-    bridge = FakeBridge(ok({"status": "ok"}))
+    # ТЗ_039 §4 + ТЗ v0.4.4 T-2: uid/args по контракту §2 + проверки возврата данных
+    payloads = {
+        "bridge_project_get_active": {"status": "ok", "opened": True, "alias": "rbproj", "uri": "local:///C:/p/a.rbprojx"},
+        "bridge_project_list_models": {"status": "ok", "models": [{"pathid": ":Модели/ЦММ1", "name": "ЦММ1", "modelType": "dtm"}]},
+        "bridge_project_activate_item": {"status": "ok", "activated": True, "via": "activate"},
+        "bridge_project_save": {"status": "ok", "saved": True, "modified": False},
+        "bridge_project_create_model": {"status": "ok", "pathid": ":Модели/ЦММ1", "name": "ЦММ1"},
+        "bridge_project_create_folder": {"status": "ok", "pathid": ":Модели/Папка", "existing": False},
+    }
+
+    def handler(action, uid, args):
+        # FakeBridge.call передаёт (action="execute", uid=..., args) — payload по uid
+        return {"result": payloads.get(uid, {"status": "ok"}), "executionState": "COMPLETED"}
+
+    bridge = FakeBridge(handler)
     async with Client(build_server(bridge)) as client:
-        await client.call_tool("robur_get_active_project", {})
-        await client.call_tool("robur_list_models", {})
-        await client.call_tool("robur_list_models", {"model_type": " dtm "})
-        await client.call_tool("robur_activate_item", {"pathid_or_name": ":Модели:ЦММ1"})
-        await client.call_tool("robur_save_project", {})
-        await client.call_tool("robur_create_model", {"model_type": "dtm"})
-        await client.call_tool(
+        active = await client.call_tool("robur_get_active_project", {})
+        models = await client.call_tool("robur_list_models", {})
+        models_dtm = await client.call_tool("robur_list_models", {"model_type": " dtm "})
+        activated = await client.call_tool("robur_activate_item", {"pathid_or_name": ":Модели:ЦММ1"})
+        saved = await client.call_tool("robur_save_project", {})
+        created = await client.call_tool("robur_create_model", {"model_type": "dtm"})
+        created2 = await client.call_tool(
             "robur_create_model",
             {"model_type": " dtm ", "folder_pathid": ":Модели", "preferred_name": " ЦММ1 "},
         )
-        await client.call_tool("robur_create_folder", {"name": " Папка "})
+        folder = await client.call_tool("robur_create_folder", {"name": " Папка "})
     assert bridge.calls == [
         ("execute", "bridge_project_get_active", []),
         ("execute", "bridge_project_list_models", [None]),
@@ -148,6 +175,14 @@ async def test_project_tools_pass_uid_and_args():
         ("execute", "bridge_project_create_model", [":Модели", "dtm", "ЦММ1"]),
         ("execute", "bridge_project_create_folder", [None, "Папка"]),
     ]
+    # ТЗ v0.4.4 T-2: данные ответа моста доходят до тулзы
+    assert not any(r.is_error for r in (active, models, models_dtm, activated, saved, created, created2, folder))
+    assert "rbproj" in text_of(active)
+    assert "ЦММ1" in text_of(models)
+    assert "via" in text_of(activated)
+    assert "saved" in text_of(saved)
+    assert ":Модели/ЦММ1" in text_of(created)
+    assert "existing" in text_of(folder)
 
 
 @pytest.mark.anyio
@@ -334,3 +369,64 @@ async def test_unavailable_and_protocol_errors_do_not_leak_details():
         protocol = await client.call_tool("robur_bridge_status", {})
     assert unavailable.is_error and "secret-name" not in text_of(unavailable)
     assert protocol.is_error and "raw internal" not in text_of(protocol)
+
+
+@pytest.mark.anyio
+async def test_fake_bridge_envelope_only_wraps_sync_execute():
+    # ТЗ v0.4.4 T-2: конверт value/valueType/serializationStatus — только для
+    # sync execute; async execute и служебные действия идут без конверта
+    bridge = FakeBridge(
+        lambda action, uid, args: {"result": 42, "executionState": "COMPLETED"},
+        wrap_in_envelope=True,
+    )
+    async with Client(build_server(bridge)) as client:
+        sync = await client.call_tool("robur_execute", {"uid": "x"})
+        async_run = await client.call_tool("robur_execute", {"uid": "x", "async_": True})
+        ping = await client.call_tool("robur_bridge_status", {})
+        listing = await client.call_tool("robur_list_commands", {})
+        job = await client.call_tool("robur_job_status", {"job_id": "abc"})
+    sync_text = text_of(sync)
+    assert not sync.is_error
+    assert '"value": 42' in sync_text
+    assert "valueType" in sync_text
+    assert "serializationStatus" in sync_text
+    for other in (async_run, ping, listing, job):
+        assert "valueType" not in text_of(other)
+
+
+def test_validate_args_rejects_non_finite_and_too_many():
+    # ТЗ v0.4.4 T-2: NaN/Inf и >64 элементов отклоняются валидацией args.
+    # Прямой вызов: MCP-транспорт приводит float("nan")/float("inf") к null ещё
+    # до тулзы (факт: call_tool с [nan] доходит как [None]), поэтому на уровне
+    # тулзы ToolError для NaN/Inf недостижим — контракт проверяем на validate_args.
+    with pytest.raises(ToolError):
+        validate_args([float("nan")])
+    with pytest.raises(ToolError):
+        validate_args([float("inf")])
+    with pytest.raises(ToolError):
+        validate_args([0] * 65)
+
+
+@pytest.mark.anyio
+async def test_execute_args_boundary_values_are_tool_errors():
+    # ТЗ v0.4.4 T-2: >64 элементов — ToolError на уровне тулзы; мост не вызывается
+    bridge = FakeBridge(ok({}))
+    async with Client(build_server(bridge)) as client:
+        many = await client.call_tool("robur_execute", {"uid": "x", "args": [0] * 65})
+    assert many.is_error
+    assert bridge.calls == []
+
+
+@pytest.mark.anyio
+async def test_empty_and_whitespace_required_fields_are_tool_errors():
+    # ТЗ v0.4.4 T-2: пустые/пробельные job_id, path, name отклоняются до моста
+    bridge = FakeBridge(ok({}))
+    async with Client(build_server(bridge)) as client:
+        job1 = await client.call_tool("robur_job_status", {"job_id": ""})
+        job2 = await client.call_tool("robur_job_status", {"job_id": "   "})
+        path1 = await client.call_tool("robur_open_project", {"path": ""})
+        path2 = await client.call_tool("robur_open_project", {"path": "  \t "})
+        name1 = await client.call_tool("robur_create_project", {"name": ""})
+        name2 = await client.call_tool("robur_create_project", {"name": "  "})
+    assert all(r.is_error for r in (job1, job2, path1, path2, name1, name2))
+    assert bridge.calls == []
