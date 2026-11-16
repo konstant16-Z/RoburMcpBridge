@@ -292,7 +292,10 @@
     Ответ: `{closed: <кол-во>, saved, failed, total, projects: [{alias, uri, hadChanges,
     saved, closed, savedModels, error?}]}`. После закрытия `get_active` → `opened:false`;
     повтор → `PROJECT_NOT_OPENED`. Сбой Close() у отдельного проекта — `error` в его записи,
-    общий статус остаётся ok. Сохранение двухуровневое: `Project.Save()` (проект +
+    общий статус остаётся ok. Закрывает только ModelProject (rbproj): для non-ModelProject
+    (road/rail/culverts/pipes в UI-сеансе) Close() вызывает CanClose() => true и закрывает
+    без сохранения — bridge_project_close такие проекты не закрывает (возвращает error в
+    записи, проект остаётся открыт). В headless non-ModelProject не встречается. Сохранение двухуровневое: `Project.Save()` (проект +
     locked-write/local модели), затем каждая изменённая модель проекта — `Save(false)`
     (Project.Save() НЕ сохраняет произвольные изменённые модели — без этого шага Close()
     открывает SaveRequest-диалоги по каждой грязной модели, наблюдение пользователя).

@@ -767,6 +767,20 @@ namespace RoburMcpBridge
                 }
                 entry["hadChanges"] = hadChanges;
 
+                // ТЗ v0.4.3 Правка A: non-ModelProject не закрываем — нет безопасного
+                // save-пути (base Project.CanClose() => true, Class285.Close() закрывает
+                // без сохранения — декомпиляция Topomatic.Robur).
+                if (mp == null)
+                {
+                    entry["savedModels"] = 0;
+                    entry["saved"] = false;
+                    entry["closed"] = false;
+                    entry["error"] = "non-ModelProject is not closed by bridge_project_close (no safe save path)";
+                    projects.Add(entry);
+                    failedCount++;
+                    continue;
+                }
+
                 // Уровень МОДЕЛЕЙ — ПЕРВЫМ (ТЗ-порядок: модели, затем project.Save()).
                 // Project.Save() сохраняет только locked-write/local модели — произвольные
                 // изменённые модели при Close() получают SaveRequest-диалог (наблюдение
@@ -822,7 +836,17 @@ namespace RoburMcpBridge
                     // проходит молча (Модели уже сохранены выше)
                     try
                     {
-                        mp.Save();
+                        // ТЗ v0.4.3 Правка B: проверка возврата Save() (в 16.0.62.12 —
+                        // true или бросает; защита от false — контракт ProjectSaveCore L2)
+                        if (!mp.Save())
+                        {
+                            entry["saved"] = false;
+                            entry["closed"] = false;
+                            entry["error"] = "Save() returned false";
+                            projects.Add(entry);
+                            failedCount++;
+                            continue;
+                        }
                         savedCount++;
                         entry["saved"] = true;
                     }

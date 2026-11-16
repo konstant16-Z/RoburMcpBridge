@@ -13,7 +13,11 @@
   сначала `Save()`, затем каждая изменённая МОДЕЛЬ проекта — `Save(false)` (Project.Save()
   не сохраняет произвольные изменённые модели — без этого шага Close() открывает
   SaveRequest-диалоги по каждой грязной модели, наблюдение пользователя: 2 запроса).
-  Ответ `{closed, saved, failed, total, projects: [{..., savedModels}]}`.
+  Ответ `{closed, saved, failed, total, projects: [{..., savedModels}]}`. Патч аудита
+  v0.4.3: проверка возврата `mp.Save()`; non-ModelProject не закрывается (см.
+  PROTOCOL.md). Поведение IProjectImp.Close() подтверждено декомпиляцией Class285
+  (Topomatic.Robur): Close() → CanClose(), без SaveRequest() — диалоги v0.4.2 были из
+  UI-авто-закрытия при create, не из нашего Close().
 - Ответ: `{closed, saved, hadChanges}`; коды: `PROJECT_NOT_OPENED`, `SAVE_FAILED`
   (сбой сохранения — проект НЕ закрывается), `PROJECT_CLOSE_FAILED` (новый).
 - Live (edu 16.0.62.12): close с несохранёнными изменениями → saved=true; переоткрытие

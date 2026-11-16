@@ -102,6 +102,10 @@ UI-сеансах; close-all обходит список и закрывает �
 ## 4. NOT_COVERED
 
 - **L-2 live** (отказ ФС при CreateDirectory) — недоступен.
+- **Правка A (skip non-ModelProject) live** — в headless non-ModelProject не
+  встречается (open/create закрывают предыдущий, ProjectList = 1 rbproj);
+  Code inspection + декомпиляция Class285 (Topomatic.Robur): Close() → CanClose()
+  (= true для base Project) — закрыл бы без сохранения.
 - **Модельный Save(false) при отказе** — диалог SaveRequest в этом случае неизбежен
   (журналируется); live-воспроизведение недоступно.
 - **M-12/N5–N7** (mkitem, хостовые CreateModel/CreateFolder) — как в v0.4.0–0.4.2.
