@@ -90,6 +90,10 @@ python -c "import sys; sys.path.insert(0,'.'); from robur_mcp.bridge_client impo
    Известное ограничение (v0.4.4 L-1, Won't fix): защита от переиспользования PID сверяет
    `processStartTimeUtc` без учёта DST fall-back — в час осеннего перевода часов (1 раз в год)
    живой экземпляр может быть ошибочно отвергнут как чужой; обход — перезапуск Robur.
+   Известное ограничение (v0.4.5-кандидат): гонка `BridgeServer.Start()` (bootstrap-поток) с
+   `ProcessExit` при быстром закрытии Robur сразу после старта — bootstrap может публиковать
+   реестр параллельно с завершением процесса (v0.4.4-fix #5 частично закрывает: проверки
+   `token.IsCancellationRequested` перед публикацией; полная синхронизация — v0.4.5).
 2. Скопировать новую DLL в Bin.
 3. Запустить Robur: `broadcasts: assembly_loaded` → `bridge_start` → Pipe → registry `<pid>.json`.
 4. Лог-проверка: `%LOCALAPPDATA%\Topomatic\RoburMcpBridge\bridge.log` — строки `module initialized`,

@@ -158,7 +158,7 @@ e2e 19/19.
   async/jobId/timeoutMs в payload; исчерпание deadline при повторных
   `PipeWriteError` → `BridgeUnavailable`; `read_timeout=0.0`.
 
-### Патч v0.4.4-fix (ревью финального плана, до коммита)
+### Патч v0.4.4-fix (ревью финального плана; закрытие расхождений аудита 35 — [отчёт 36](plugin-registry/RoburMcpBridge/reports/36_BRIDGE_V044FIX_AUDIT_35.md))
 
 - **#1** `CloseProjectsCore`: `entry["savedModels"]` в КАЖДОЙ записи ответа (поле
   отсутствовало в основном пути).
