@@ -1,4 +1,4 @@
-// RoburMcpBridge — ProjectArgs (v0.4.4; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
+// RoburMcpBridge — ProjectArgs (v0.4.5; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
 // ModelProject.GetModelIds(), ТЗ v0.4.0: GetChilds контейнеров наполняется лениво из SoftReferences
 // и у свежесозданных/незагруженных папок пуст — наблюдение приёмки v0.3.9 и отчёт 31)
 using System;

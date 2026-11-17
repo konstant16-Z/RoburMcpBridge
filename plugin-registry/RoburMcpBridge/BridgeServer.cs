@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeServer (v0.4.4; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
+// RoburMcpBridge — BridgeServer (v0.4.5; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
 using System.IO;
 using System;
 using System.Collections;
@@ -535,6 +535,8 @@ namespace RoburMcpBridge
                 case "SAVE_FAILED": return "SaveFailed";
                 case "MODEL_CREATE_FAILED": return "ModelCreateFailed";
                 case "UI_BUSY": return "UiBusy";                             // ТЗ v0.4.0 M9
+                case "INVALID_ARGS": return "InvalidArguments";              // ТЗ v0.4.5 L-2
+                case "BRIDGE_UNAVAILABLE": return "BridgeUnavailable";       // ТЗ v0.4.5 L-2
                 default: return "CommandError";
             }
         }
@@ -1437,6 +1439,19 @@ namespace RoburMcpBridge
 
             if (HasTypeInHierarchy(executionEx, "MessageException"))
             {
+                // ТЗ v0.4.5 M-1 (Class139.method_24): mkitem/mkfolder бросает
+                // MessageException при сбое создания (ФС, редактор, sFileExists,
+                // UnlockWrite/UpdateModelsMasterStatus в finally) — для create_model/
+                // create_folder это MODEL_CREATE_FAILED (тип валиден, лицензия не отказ),
+                // не COMMAND_LOCKED_OR_REJECTED. Orphan-cleanup не тронут: внешний catch
+                // в CreateModelCore/CreateFolderCore видит исключение и created == null.
+                if (uid == "bridge_project_create_model" || uid == "bridge_project_create_folder")
+                {
+                    code = "MODEL_CREATE_FAILED";
+                    type = "ModelCreateFailed";
+                    message = TruncateText(exMsg, 2000);
+                    return;
+                }
                 code = "COMMAND_LOCKED_OR_REJECTED";
                 type = "CommandLockedOrRejected";
                 message = TruncateText(exMsg, 2000);

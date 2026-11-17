@@ -5,6 +5,30 @@
 [TRANSPORT_TESTS.md](plugin-registry/RoburMcpBridge/TRANSPORT_TESTS.md),
 [LIFECYCLE_TESTS.md](plugin-registry/RoburMcpBridge/LIFECYCLE_TESTS.md)).
 
+## v0.4.5 (2026-11-17) — MessageException от mkitem → MODEL_CREATE_FAILED + Low-косметика (ТЗ_045, отчёт 37)
+
+- **M-1 (Medium)**: `ClassifyExecutionException` — `MessageException` (mkitem/mkfolder:
+  `sFileExists`, сбой UnlockWrite/UpdateModelsMasterStatus в finally — Class139.method_24)
+  для `bridge_project_create_model`/`bridge_project_create_folder` классифицируется как
+  `MODEL_CREATE_FAILED`/`ModelCreateFailed`, не `COMMAND_LOCKED_OR_REJECTED`. Orphan-cleanup
+  не тронут (внешний catch видит исключение, `created == null` → RemoveNewChildren).
+- **L-1**: `bridge_client._parse` — `{"protocolVersion": true}` отклоняется (bool; `True == 1`
+  в Python раньше проходил проверку) → `BridgeProtocolError`.
+- **L-2**: `ErrorTypeForCode`: `INVALID_ARGS` → `InvalidArguments`,
+  `BRIDGE_UNAVAILABLE` → `BridgeUnavailable` (раньше — общий `CommandError`).
+- **L-3**: `RegistryManager.PublishEntry` — `Process.GetCurrentProcess()` в `using`
+  (native-handle `StartTime` не висит до финализатора).
+- **won't fix**: гонка `Start()`/`ProcessExit` — переформулирована в INSTALL.md как known
+  limitation (v0.4.4-fix #5 частично закрывает token-проверками; остаточное окно —
+  микросекунда между `new Thread(...)` и `Start()`).
+- **Реестры (Class139.cs evidence, Decompilation 16.0.62.12)**: M12 — orphan-window
+  подтверждён (PASSED Code inspection; live NOT_COVERED), M13/M18/M23 — evidence
+  Class139.method_24 (mkitem идемпотентен для folder, бросает MessageException для
+  файлов; dedup-цикл в корне промахивается — root Uri = файл проекта); новые
+  M-64/M-65/M-66/M-67.
+- Верификация: сборка 0/0, C# unit **102/102** (+Test_V045_MessageExceptionFromMkitem ×3,
+  L3 +2 кейса), pytest **70** (+test_protocol_version_true_is_protocol_error); live — см. отчёт 37.
+
 ## v0.4.4 (2026-11-16) — аудит v0.4.3 (ТЗ_044, отчёт 35)
 
 ### High

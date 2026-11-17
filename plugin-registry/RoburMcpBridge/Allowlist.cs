@@ -1,4 +1,4 @@
-// RoburMcpBridge — Allowlist (v0.4.4; allowlist pipe-клиента (без изменений с ТЗ_038))
+// RoburMcpBridge — Allowlist (v0.4.5; allowlist pipe-клиента (без изменений с ТЗ_038))
 using System;
 using System.Collections.Generic;
 using System.IO;

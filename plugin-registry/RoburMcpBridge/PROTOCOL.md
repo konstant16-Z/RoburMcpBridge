@@ -248,7 +248,7 @@
 | `ITEM_AMBIGUOUS` | **project_* tools (v0.3.9/v0.4.0 H1)**: аргумент-имя совпал у нескольких узлов дерева — использовать pathid из `bridge_project_list_models` (ветка достижима: поиск возвращает null при >1 совпадений) |
 | `ACTIVATE_FAILED` | **`bridge_project_activate_item` (v0.4.0 M5)**: `activate` вернул false, а fallback `open` не подтвердил активацию; с v0.4.4 (L-19) — ВСЕГДА ошибка при неподтверждённой активации (раньше возвращался ok с `activated:false, via:"opened"`; модель могла быть открыта — проверять через `list_models`) |
 | `SAVE_FAILED` | **`bridge_project_save` (v0.3.9)**: `ModelProject.Save()` бросил (в т.ч. `NotImplementedException` для Temporary-проектов) или вернул false (v0.4.0 L2) |
-| `MODEL_CREATE_FAILED` | **project_* tools (v0.3.9)**: `mkitem` вернул null — молчаливый отказ лицензии или незарегистрированный редактор модели (см. ApiNotes/pitfalls.md §4) |
+| `MODEL_CREATE_FAILED` | **project_* tools (v0.3.9)**: `mkitem` вернул null — молчаливый отказ лицензии или незарегистрированный редактор модели (см. ApiNotes/pitfalls.md §4); с v0.4.5 — также `mkitem`/`mkfolder` бросил `MessageException` (ФС, редактор, конфликт имени файла `sFileExists`, UnlockWrite/UpdateModelsMasterStatus в finally — Class139.method_24): для `bridge_project_create_model`/`bridge_project_create_folder` классифицируется как `MODEL_CREATE_FAILED`/`ModelCreateFailed`, НЕ `COMMAND_LOCKED_OR_REJECTED` (v0.4.5 M-64) |
 | `UI_BUSY` | **v0.4.0 M9**: `list_commands` при занятом/недоступном UI-потоке — точный код вместо «пустого каталога». **Расширение v0.4.1 M-11**: `create_model`/`create_folder` при `TransactionManager.ActionIsExecuting` (гонка с UI-Undo) — повторить через короткий интервал |
 | `PROJECT_FOLDER_CONFLICT` | **`bridge_project_create` (v0.4.1 M-8)**: подпапка `<folder>/<sanitizedName>/` существует и непуста — проект не создаётся (защита от затирания неполного проекта после `TIMED_OUT_RUNNING`); выбрать другое имя или очистить папку |
 | `PATH_TOO_LONG` | **`bridge_project_create` (v0.4.1 H-5)**: путь до `.rbprojx` длиннее `MaxProjectPathLength` (200) — net48, long path не гарантирован; сократить имя/папку |
@@ -358,3 +358,17 @@ SaveRequest-диалог (ждёт человека) → create висит до 
 Митигация — перед новым `create` вызвать `bridge_project_close` (save-by-default:
 сохраняет изменённые модели и проект молча, ProjectList пуст → create без диалогов;
 замер v0.4.4: create 6.7–10 с против 97 с/таймаут при грязном предыдущем).
+
+### Dedup в корне не работает (v0.4.5, evidence Class139.method_24)
+
+`PluginCoreOps.CreateModel` перед `mkitem` выполняет dedup-поиск по
+`folderModel.Uri` + имени. У **корня проекта** `Uri` — это файл проекта
+(`*.rbprojx`), поэтому `FindModel(folder.Uri, name)` существующий узел в корне
+не находит → dedup промахивается → `mkitem` бросает `MessageException`
+(`Resources.sFileExists`) → с v0.4.5 клиент получает `MODEL_CREATE_FAILED`/
+`ModelCreateFailed` (раньше — `COMMAND_LOCKED_OR_REJECTED`, неверная семантика).
+Практическое правило для агентов: при создании модели в КОРНЕ проекта после
+`MODEL_CREATE_FAILED` с «file exists» — имя занято; выбрать другое имя или
+создавать в подпапке (там dedup-цикл работает, `deduplicated=true`).
+Задокументировано в отчёте 30 §3; evidence — Decompilation 16.0.62.12
+(Class139.method_24, FindModelFromFullPath).

@@ -326,7 +326,10 @@ class PipeBridgeClient:
             response = json.loads(message.decode("utf-8-sig"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise BridgeProtocolError("The bridge returned a non-JSON response.") from exc
-        if not isinstance(response, dict) or response.get("protocolVersion") != PROTOCOL_VERSION:
+        # ТЗ v0.4.5 L-1: True == 1 в Python — {"protocolVersion": true} проходил проверку
+        # `!= PROTOCOL_VERSION`; bool явно отклоняется
+        proto_ver = response.get("protocolVersion") if isinstance(response, dict) else None
+        if isinstance(proto_ver, bool) or proto_ver != PROTOCOL_VERSION:
             raise BridgeProtocolError("Unexpected protocol version in the bridge response.")
 
         error = response.get("error")

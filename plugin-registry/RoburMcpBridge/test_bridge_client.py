@@ -407,6 +407,14 @@ def test_non_json_wrong_version_and_unknown_status_are_protocol_errors():
             pipe.call("ping")
 
 
+def test_protocol_version_true_is_protocol_error():
+    # ТЗ v0.4.5 L-1: True == 1 в Python — bool protocolVersion раньше проходил проверку
+    pipe = ScriptedPipe(reads=[lambda r: json.dumps(
+        {"protocolVersion": True, "requestId": r["requestId"], "status": "ok", "result": {}}).encode()])
+    with pytest.raises(BridgeProtocolError):
+        pipe.call("ping")
+
+
 def test_bom_in_response_is_tolerated():
     pipe = ScriptedPipe(reads=[lambda r: b"\xef\xbb\xbf" + ok_message(r)])
     assert pipe.call("ping")["result"] == {"status": "pong"}

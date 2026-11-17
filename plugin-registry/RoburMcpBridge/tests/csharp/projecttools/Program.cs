@@ -113,6 +113,9 @@ namespace ProjectToolsTests
             Test_M4_Sanitize_Budget();
             Test_V044_Sanitize_MultibyteAndSurrogate();
 
+            // ТЗ v0.4.5
+            Test_V045_MessageExceptionFromMkitem();
+
             int total = _checks;
             Console.WriteLine();
             Console.WriteLine("PASSED: " + (total - _failures) + "/" + total + ", FAILED: " + _failures);
@@ -1028,6 +1031,8 @@ namespace ProjectToolsTests
                 { "PROJECT_NOT_FOUND", "ProjectNotFound" },
                 { "ITEM_AMBIGUOUS", "ItemAmbiguous" },
                 { "PROJECT_CLOSE_FAILED", "ProjectCloseFailed" },   // ТЗ v0.4.4 L-2
+                { "INVALID_ARGS", "InvalidArguments" },             // ТЗ v0.4.5 L-2
+                { "BRIDGE_UNAVAILABLE", "BridgeUnavailable" },      // ТЗ v0.4.5 L-2
                 { "НЕИЗВЕСТНЫЙ_КОД", "CommandError" },
             };
 
@@ -1036,6 +1041,37 @@ namespace ProjectToolsTests
                 string actual = (string)method.Invoke(null, new object[] { kv.Key });
                 Check("L3: ErrorTypeForCode(" + kv.Key + ") == " + kv.Value, actual == kv.Value, actual);
             }
+        }
+
+        // ---- ТЗ v0.4.5 M-1: MessageException от mkitem для create_model/create_folder →
+        // MODEL_CREATE_FAILED (Class139.method_24 бросает MessageException: sFileExists,
+        // UnlockWrite/UpdateModelsMasterStatus в finally), не COMMAND_LOCKED_OR_REJECTED.
+        // Прямой тест ClassifyExecutionException (private static, out-параметры).
+        private static void Test_V045_MessageExceptionFromMkitem()
+        {
+            var classify = typeof(BridgeServer).GetMethod(
+                "ClassifyExecutionException", BindingFlags.NonPublic | BindingFlags.Static);
+
+            void CheckMkitem(string uid, string expectedCode, string expectedType, string label)
+            {
+                var args = new object[] {
+                    new Topomatic.ApplicationPlatform.MessageException("file exists"), uid, null, null, null };
+                classify.Invoke(null, args);
+                string code = (string)args[2], type = (string)args[3];
+                Check("M-64 (v0.4.5): MessageException + " + uid + " -> " + expectedCode,
+                    code == expectedCode && type == expectedType, code + "/" + type);
+            }
+
+            CheckMkitem("bridge_project_create_model", "MODEL_CREATE_FAILED", "ModelCreateFailed", "model");
+            CheckMkitem("bridge_project_create_folder", "MODEL_CREATE_FAILED", "ModelCreateFailed", "folder");
+
+            // не сломали общий случай: другой uid → прежний код
+            var other = new object[] {
+                new Topomatic.ApplicationPlatform.MessageException("x"), "bridge_status", null, null, null };
+            classify.Invoke(null, other);
+            Check("M-64 (v0.4.5): MessageException + bridge_status -> COMMAND_LOCKED_OR_REJECTED (не сломали)",
+                (string)other[2] == "COMMAND_LOCKED_OR_REJECTED" && (string)other[3] == "CommandLockedOrRejected",
+                other[2] + "/" + other[3]);
         }
     }
 }

@@ -1,4 +1,4 @@
-// RoburMcpBridge — RegistryManager (v0.4.4; реестр экземпляров (PublishEntry -> bool, повторы H3))
+// RoburMcpBridge — RegistryManager (v0.4.5; реестр экземпляров (PublishEntry -> bool, повторы H3))
 using System.ComponentModel;
 using System;
 using System.Collections.Generic;
@@ -40,22 +40,28 @@ namespace RoburMcpBridge
                 string path = GetRegistryPath();
                 string tmpPath = path + ".tmp";
 
-                Process p = Process.GetCurrentProcess();
+                // ТЗ v0.4.5 L-3: Process в using — StartTime открывает нативный handle
+                // до GC; иначе он висит до финализатора
+                int pid;
                 string startTimeUtc;
-                try
+                using (Process p = Process.GetCurrentProcess())
                 {
-                    startTimeUtc = p.StartTime.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
-                }
-                catch (Exception ex)
-                {
-                    // M4: для текущего процесса StartTime доступен; fallback — только аварийный
-                    BridgeLog.Error("PublishEntry(StartTime)", ex);
-                    startTimeUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                    pid = p.Id;
+                    try
+                    {
+                        startTimeUtc = p.StartTime.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+                    }
+                    catch (Exception ex)
+                    {
+                        // M4: для текущего процесса StartTime доступен; fallback — только аварийный
+                        BridgeLog.Error("PublishEntry(StartTime)", ex);
+                        startTimeUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                    }
                 }
 
                 Dictionary<string, object> entry = new Dictionary<string, object>
                 {
-                    { "pid", p.Id },
+                    { "pid", pid },
                     { "processStartTimeUtc", startTimeUtc },
                     { "pipeName", BridgeConfig.PipeName },
                     { "protocolVersion", BridgeConfig.ProtocolVersion },

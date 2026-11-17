@@ -1,4 +1,4 @@
-// RoburMcpBridge — Module.cs (v0.4.4; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
+// RoburMcpBridge — Module.cs (v0.4.5; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;

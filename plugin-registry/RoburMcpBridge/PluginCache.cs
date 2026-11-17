@@ -1,4 +1,4 @@
-// RoburMcpBridge — PluginCache (v0.4.4; кэш плагинов (без изменений с ТЗ_038))
+// RoburMcpBridge — PluginCache (v0.4.5; кэш плагинов (без изменений с ТЗ_038))
 using System;
 using System.IO;
 using System.Threading;
