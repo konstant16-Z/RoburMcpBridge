@@ -5,7 +5,7 @@
 [TRANSPORT_TESTS.md](plugin-registry/RoburMcpBridge/TRANSPORT_TESTS.md),
 [LIFECYCLE_TESTS.md](plugin-registry/RoburMcpBridge/LIFECYCLE_TESTS.md)).
 
-## v0.4.5 (2026-11-17) — MessageException от mkitem → MODEL_CREATE_FAILED + Low-косметика (ТЗ_045, отчёт 37)
+## v0.4.5 (2026-11-17) — MessageException от mkitem → MODEL_CREATE_FAILED + Low-косметика (ТЗ_045, [отчёт 37](reports/37_BRIDGE_V045_MKITEM_CLASS139.md))
 
 - **M-1 (Medium)**: `ClassifyExecutionException` — `MessageException` (mkitem/mkfolder:
   `sFileExists`, сбой UnlockWrite/UpdateModelsMasterStatus в finally — Class139.method_24)
