@@ -113,8 +113,10 @@ namespace ProjectToolsTests
             Test_M4_Sanitize_Budget();
             Test_V044_Sanitize_MultibyteAndSurrogate();
 
-            // ТЗ v0.4.5
+            // ТЗ v0.4.5 / v0.4.5-fix
             Test_V045_MessageExceptionFromMkitem();
+            Test_V045_Sanitize_DictionaryBytesBudget();
+            Test_V045_ResolveTemplate_RelativeWithoutExtension();
 
             int total = _checks;
             Console.WriteLine();
@@ -1043,35 +1045,105 @@ namespace ProjectToolsTests
             }
         }
 
-        // ---- ТЗ v0.4.5 M-1: MessageException от mkitem для create_model/create_folder →
-        // MODEL_CREATE_FAILED (Class139.method_24 бросает MessageException: sFileExists,
-        // UnlockWrite/UpdateModelsMasterStatus в finally), не COMMAND_LOCKED_OR_REJECTED.
-        // Прямой тест ClassifyExecutionException (private static, out-параметры).
+        // ---- ТЗ v0.4.5-fix M-64: MessageException от mkitem/mkfolder ловится в Module.cs
+        // (ProjectCreateModelCore/ProjectCreateFolderCore) через TryFindMessageException —
+        // в проде Robur оборачивает исключение [cmd] в Exception0, поэтому ветка
+        // MessageException в ClassifyExecutionException недостижима. Тесты:
+        // TryFindMessageException (прямой / обёрнутый / негатив) + классификатор вне mkitem.
         private static void Test_V045_MessageExceptionFromMkitem()
         {
+            // 1) прямой MessageException → найден, сообщение сохранено
+            var direct = new Topomatic.ApplicationPlatform.MessageException("file exists");
+            bool ok1 = ProjectArgs.TryFindMessageException(direct, out Exception found1);
+            Check("M-64 (v0.4.5-fix): TryFindMessageException — прямой MessageException найден",
+                ok1 && found1 != null && found1.Message == "file exists",
+                ok1 ? found1.Message : "not found");
+
+            // 2) обёртка Exception0-стиля: MessageException во внутреннем исключении
+            var wrapped = new Exception(
+                "Plugin executing exception: bridge_project_create_model",
+                new Topomatic.ApplicationPlatform.MessageException("file exists"));
+            bool ok2 = ProjectArgs.TryFindMessageException(wrapped, out Exception found2);
+            Check("M-64 (v0.4.5-fix): TryFindMessageException — MessageException найден в цепочке обёртки",
+                ok2 && found2 != null && found2.Message == "file exists",
+                ok2 ? found2.GetType().Name + ": " + found2.Message : "not found");
+
+            // 3) негатив: не-MessageException → false
+            bool ok3 = ProjectArgs.TryFindMessageException(
+                new InvalidOperationException("x"), out Exception found3);
+            Check("M-64 (v0.4.5-fix): TryFindMessageException — InvalidOperationException -> false",
+                !ok3 && found3 == null, ok3 ? "unexpectedly found" : "false");
+
+            // 4) классификатор вне mkitem/mkfolder не менялся
             var classify = typeof(BridgeServer).GetMethod(
                 "ClassifyExecutionException", BindingFlags.NonPublic | BindingFlags.Static);
+            var args = new object[] {
+                new Topomatic.ApplicationPlatform.MessageException("x"), "bridge_status", null, null, null };
+            classify.Invoke(null, args);
+            Check("M-64 (v0.4.5-fix): ClassifyExecutionException MessageException + bridge_status -> COMMAND_LOCKED_OR_REJECTED",
+                (string)args[2] == "COMMAND_LOCKED_OR_REJECTED" && (string)args[3] == "CommandLockedOrRejected",
+                args[2] + "/" + args[3]);
+        }
 
-            void CheckMkitem(string uid, string expectedCode, string expectedType, string label)
+        // ---- ТЗ v0.4.5-fix: байтовый бюджет КЛЮЧЕЙ IDictionary (перенос из отчёта 36 §8.5) —
+        // 100 длинных ключей (10 KiB) + скалярные значения: бюджет пробивается keyStr,
+        // не значениями/счётчиком элементов.
+        private static void Test_V045_Sanitize_DictionaryBytesBudget()
+        {
+            var sanitize = typeof(BridgeServer).GetMethod(
+                "SanitizeObjectRecursive", BindingFlags.NonPublic | BindingFlags.Static);
+            var stateType = typeof(BridgeServer).GetNestedType("SanitizeState", BindingFlags.NonPublic);
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            for (int i = 0; i < 100; i++)
             {
-                var args = new object[] {
-                    new Topomatic.ApplicationPlatform.MessageException("file exists"), uid, null, null, null };
-                classify.Invoke(null, args);
-                string code = (string)args[2], type = (string)args[3];
-                Check("M-64 (v0.4.5): MessageException + " + uid + " -> " + expectedCode,
-                    code == expectedCode && type == expectedType, code + "/" + type);
+                payload[new string('k', 10 * 1024) + "_" + i] = i; // ~10 KiB на ключ, значение — скаляр
             }
 
-            CheckMkitem("bridge_project_create_model", "MODEL_CREATE_FAILED", "ModelCreateFailed", "model");
-            CheckMkitem("bridge_project_create_folder", "MODEL_CREATE_FAILED", "ModelCreateFailed", "folder");
+            object state = Activator.CreateInstance(stateType);
+            object result = sanitize.Invoke(null, new[] { (object)payload, (object)0, state });
+            bool truncated = (bool)stateType.GetField("Truncated").GetValue(state);
+            var sanitized = result as Dictionary<string, object>;
+            Check("M-64b (v0.4.5-fix): IDictionary 100×10KiB ключей -> Truncated=true (бюджет по keyStr)",
+                truncated, "truncated=" + truncated);
+            Check("M-64b (v0.4.5-fix): IDictionary 100×10KiB ключей -> Count < 100 (бюджет исчерпан ключами)",
+                sanitized != null && sanitized.Count < 100,
+                "count=" + (sanitized == null ? -1 : sanitized.Count));
+        }
 
-            // не сломали общий случай: другой uid → прежний код
-            var other = new object[] {
-                new Topomatic.ApplicationPlatform.MessageException("x"), "bridge_status", null, null, null };
-            classify.Invoke(null, other);
-            Check("M-64 (v0.4.5): MessageException + bridge_status -> COMMAND_LOCKED_OR_REJECTED (не сломали)",
-                (string)other[2] == "COMMAND_LOCKED_OR_REJECTED" && (string)other[3] == "CommandLockedOrRejected",
-                other[2] + "/" + other[3]);
+        // ---- ТЗ v0.4.5-fix S10: ResolveTemplate для относительного пути БЕЗ .zip —
+        // fromFolderZip-вариант + провал к cwd исключён (return null).
+        private static void Test_V045_ResolveTemplate_RelativeWithoutExtension()
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "v045-relzip-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tmp, "sub"));
+            string road = Path.Combine(tmp, "sub", "Road.zip");
+            File.WriteAllText(road, "x");
+            string oldCwd = Environment.CurrentDirectory;
+            try
+            {
+                // артефакт в cwd НЕ должен использоваться: sub\Missing.zip в cwd есть,
+                // но в доверенном каталоге его нет → null
+                Directory.CreateDirectory(Path.Combine(oldCwd, "sub"));
+                File.WriteAllText(Path.Combine(oldCwd, "sub", "Missing.zip"), "cwd-artifact");
+
+                string resolved = ProjectArgs.ResolveTemplate("sub\\Road", tmp);
+                Check("S10 (v0.4.5-fix): 'sub\\Road' без .zip -> sub\\Road.zip внутри tmp",
+                    resolved != null && resolved.EndsWith(Path.Combine("sub", "Road.zip"), StringComparison.OrdinalIgnoreCase)
+                    && resolved.StartsWith(tmp, StringComparison.OrdinalIgnoreCase),
+                    resolved ?? "null");
+
+                string missing = ProjectArgs.ResolveTemplate("sub\\Missing", tmp);
+                Check("S10 (v0.4.5-fix): 'sub\\Missing' (нет в tmp, артефакт в cwd) -> null",
+                    missing == null, missing ?? "null");
+            }
+            finally
+            {
+                Environment.CurrentDirectory = oldCwd;
+                try { Directory.Delete(tmp, true); } catch { }
+                try { File.Delete(Path.Combine(oldCwd, "sub", "Missing.zip")); } catch { }
+                try { Directory.Delete(Path.Combine(oldCwd, "sub")); } catch { }
+            }
         }
     }
 }

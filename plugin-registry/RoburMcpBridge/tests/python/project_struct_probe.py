@@ -262,6 +262,17 @@ def main() -> int:
         call, "bridge_project_create_model", [model_pathid, "dtm", ""], "INVALID_ARGS")
     check("create_model в не-папку -> INVALID_ARGS", bad_folder_ok, bad_folder_detail)
 
+    # --- ТЗ v0.4.5-fix M-64: dedup в КОРНЕ не работает (root Uri = файл проекта,
+    # Class139.method_24 FindModelFromFullPath) → mkitem бросает MessageException
+    # ("file exists") → MODEL_CREATE_FAILED, не PLUGIN_EXECUTION_FAILED/COMMAND_LOCKED_OR_REJECTED
+    root_model = unwrap(call("bridge_project_create_model", ["", "dtm", "Корень-дубль"]))
+    check("M-64: create_model в корне -> ok",
+          root_model.get("status") == "ok", json.dumps(root_model, ensure_ascii=False)[:160])
+    root_dup_ok, root_dup_detail = expected_code(
+        call, "bridge_project_create_model", ["", "dtm", "Корень-дубль"], "MODEL_CREATE_FAILED")
+    check("M-64: дубль в корне -> MODEL_CREATE_FAILED (не PLUGIN_EXECUTION_FAILED/COMMAND_LOCKED_OR_REJECTED)",
+          root_dup_ok, root_dup_detail)
+
     # --- save_project
     saved = unwrap(call("bridge_project_save", []))
     check("save: saved=true", saved.get("saved") is True, json.dumps(saved, ensure_ascii=False)[:160])

@@ -1,4 +1,4 @@
-# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.4)
+# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.5)
 
 ## Состав
 

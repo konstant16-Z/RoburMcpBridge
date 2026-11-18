@@ -71,8 +71,10 @@ INSTRUCTIONS = (
     "tree (folders and root included) while count is after the model_type filter. robur_create_model "
     "accepts dtm and application/dwg only (document extension .sfcx/.dwp is appended automatically; "
     "road/rail/culvert models are created from the Robur UI); it is NOT idempotent, so do not retry "
-    "after an unknown outcome; when the requested name is taken it creates <name>(1) and reports "
-    "deduplicated=true (not an error). robur_create_folder is idempotent: it returns the existing "
+    "after an unknown outcome; when the requested name is taken INSIDE A FOLDER it creates <name>(1) "
+    "and reports deduplicated=true (not an error) — at the PROJECT ROOT auto-dedup does NOT work: "
+    "a taken name returns MODEL_CREATE_FAILED (host 'file exists'), pick another name or create in "
+    "a subfolder. robur_create_folder is idempotent: it returns the existing "
     "node with existing=true instead of duplicating; a name occupied by a non-folder item is "
     "rejected (INVALID_ARGS). robur_activate_item: plan models get planLayerActivated=true; drawings "
     "get editorWindowActivated=true (their window is brought to front — plan-layer activation does "
@@ -429,7 +431,7 @@ def build_server(bridge: BridgeClient) -> MCPServer:
     ) -> dict[str, Any]:
         """Creates a new model node in the open project tree. Allowed types: dtm (terrain surface, .sfcx) and application/dwg (drawing, .dwp). Not idempotent: a retry after an unknown outcome may create a duplicate.
 
-        The document extension is appended automatically when missing (a bare name would create a node without the document). If the name is taken, the node is created as <name>(1) — deduplicated=true, not an error. Other model types (road, rail, culvert...) are created from the Robur UI."""
+        The document extension is appended automatically when missing (a bare name would create a node without the document). If the name is taken INSIDE A FOLDER, the node is created as <name>(1) — deduplicated=true, not an error. At the PROJECT ROOT auto-dedup does not work (host limitation): a taken name returns MODEL_CREATE_FAILED — pick another name or create in a subfolder. Other model types (road, rail, culvert...) are created from the Robur UI."""
         cleaned_type = (model_type or "").strip()
         if not cleaned_type:
             raise ToolError("'model_type' must be a non-empty string.")

@@ -560,6 +560,30 @@ namespace RoburMcpBridge
         }
 
         /// <summary>
+        /// ТЗ v0.4.5-fix M-64: ищет MessageException в цепочке исключений (ex,
+        /// InnerException, ...) И в цепочке BaseType каждого — Robur оборачивает
+        /// исключения [cmd]-методов в Exception0("Plugin executing exception: ..."),
+        /// поэтому сам тип MessageException в ClassifyExecutionException недостижим.
+        /// Сравнение по ИМЕНИ типа (Ordinal) — сборка хоста не референсится напрямую.
+        /// </summary>
+        public static bool TryFindMessageException(Exception ex, out Exception found)
+        {
+            for (Exception cur = ex; cur != null; cur = cur.InnerException)
+            {
+                for (Type t = cur.GetType(); t != null; t = t.BaseType)
+                {
+                    if (string.Equals(t.Name, "MessageException", StringComparison.Ordinal))
+                    {
+                        found = cur;
+                        return true;
+                    }
+                }
+            }
+            found = null;
+            return false;
+        }
+
+        /// <summary>
         /// ПРЯМОЙ ребёнок каталога (ТЗ v0.4.1 H-1): uri внутри baseDirAbs и остаток пути
         /// не содержит разделителей («Модели» — да, «Модели/ЦММ/Eg.sfcx» — нет).
         /// Для корня базой служит DirectoryUri проекта — без Direct-проверки матчились

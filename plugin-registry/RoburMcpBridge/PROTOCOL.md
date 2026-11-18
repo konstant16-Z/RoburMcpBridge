@@ -1,4 +1,4 @@
-# PROTOCOL.md — Pipe-протокол RoburMcpBridge V1 (v0.4.4)
+# PROTOCOL.md — Pipe-протокол RoburMcpBridge V1 (v0.4.5)
 
 Внутренний протокол между внешним Python MCP-сервером (`robur_mcp`) и C#-плагином
 `RoburMcpBridge` внутри запущенного Robur. Транспорт — Named Pipe в режиме

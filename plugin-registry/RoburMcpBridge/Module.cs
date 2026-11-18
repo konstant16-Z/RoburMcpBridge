@@ -1159,13 +1159,19 @@ namespace RoburMcpBridge
             // ТЗ v0.4.0 M6: began-флаг — EndUpdate только после успешного BeginUpdate.
             bool began = false;
             IProjectModel created = null;
+            // ТЗ v0.4.5-fix M-64: true ТОЛЬКО вокруг вызова PluginCoreOps (mkitem) —
+            // Robur оборачивает исключения [cmd]-методов в Exception0, поэтому MessageException
+            // в BridgeServer.ClassifyExecutionException недостижим; ловим его ЗДЕСЬ.
+            bool inHostCreate = false;
             try
             {
                 project.TransactionManager.BeginUpdate();
                 began = true;
 
                 Stopwatch watch = Stopwatch.StartNew();
+                inHostCreate = true;
                 created = PluginCoreOps.CreateModel(folder, modelType, preferredName);
+                inHostCreate = false;
                 watch.Stop();
                 if (created == null)
                 {
@@ -1202,7 +1208,7 @@ namespace RoburMcpBridge
                     !string.Equals(actualName, preferredName, StringComparison.Ordinal);
                 return model;
             }
-            catch
+            catch (Exception ex)
             {
                 // orphan-trap: созданный узел без данных роняет Robur при перерисовке/сохранении
                 // (SurfaceIO ImportCommand.cs:409-434) — снимаем узел, ошибку отдаём наверх.
@@ -1212,9 +1218,9 @@ namespace RoburMcpBridge
                     {
                         folder.Remove(created, false);
                     }
-                    catch (Exception ex)
+                    catch (Exception exCleanup)
                     {
-                        BridgeLog.Warn("bridge_project_create_model: orphan cleanup failed: " + ex.Message);
+                        BridgeLog.Warn("bridge_project_create_model: orphan cleanup failed: " + exCleanup.Message);
                     }
                 }
                 else
@@ -1222,6 +1228,19 @@ namespace RoburMcpBridge
                     // ТЗ v0.4.0 M8: узел создан хостом, но CreateModel бросил → diff по реестру.
                     ProjectArgs.RemoveNewChildren(
                         folder, ProjectArgs.GetRegistryModels(project), folderBaseDir, childrenBefore);
+                }
+
+                // ТЗ v0.4.5-fix M-64: mkitem бросил MessageException (sFileExists, ФС,
+                // UnlockWrite/UpdateModelsMasterStatus в finally) — Robur обернёт его в
+                // Exception0 → BridgeServer получил бы PLUGIN_EXECUTION_FAILED. Возвращаем
+                // MODEL_CREATE_FAILED здесь: ProjectError из [cmd] НЕ оборачивается
+                // Exception0, orphan-cleanup выше уже выполнен, finally (EndUpdate) сработает.
+                if (inHostCreate && ProjectArgs.TryFindMessageException(ex, out Exception msgEx))
+                {
+                    BridgeLog.Warn("bridge_project_create_model: mkitem failed: " + msgEx.Message);
+                    return ProjectArgs.ProjectError(
+                        "MODEL_CREATE_FAILED",
+                        "model was not created (type: " + modelType + "): " + msgEx.Message);
                 }
 
                 throw;
@@ -1356,12 +1375,17 @@ namespace RoburMcpBridge
 
             // ТЗ v0.4.0 M6: began-флаг — EndUpdate только после успешного BeginUpdate.
             bool began = false;
+            // ТЗ v0.4.5-fix M-64: true ТОЛЬКО вокруг вызова PluginCoreOps (mkfolder) —
+            // MessageException ловится в catch ниже, см. комментарий в create_model.
+            bool inHostCreate = false;
             try
             {
                 project.TransactionManager.BeginUpdate();
                 began = true;
 
+                inHostCreate = true;
                 IProjectModel folder = existingNode ?? PluginCoreOps.CreateFolder(parent, name);
+                inHostCreate = false;
                 if (folder == null)
                 {
                     return ProjectArgs.ProjectError(
@@ -1395,7 +1419,7 @@ namespace RoburMcpBridge
                 model["existing"] = existing;
                 return model;
             }
-            catch
+            catch (Exception ex)
             {
                 // ТЗ v0.4.0 M7: orphan-cleanup по diff реестра — CreateFolder при исключении
                 // мог оставить новый узел; хостовое поведение не перепроверяется (декомпиляции
@@ -1404,6 +1428,17 @@ namespace RoburMcpBridge
                 {
                     ProjectArgs.RemoveNewChildren(
                         parent, ProjectArgs.GetRegistryModels(project), parentBaseDir, childrenBefore);
+                }
+
+                // ТЗ v0.4.5-fix M-64: mkfolder бросил MessageException — возвращаем
+                // MODEL_CREATE_FAILED здесь (до throw; Robur иначе обернул бы в Exception0
+                // → PLUGIN_EXECUTION_FAILED); orphan-cleanup выше уже выполнен.
+                if (inHostCreate && ProjectArgs.TryFindMessageException(ex, out Exception msgEx))
+                {
+                    BridgeLog.Warn("bridge_project_create_folder: mkfolder failed: " + msgEx.Message);
+                    return ProjectArgs.ProjectError(
+                        "MODEL_CREATE_FAILED",
+                        "folder was not created (name: " + name + "): " + msgEx.Message);
                 }
 
                 throw;

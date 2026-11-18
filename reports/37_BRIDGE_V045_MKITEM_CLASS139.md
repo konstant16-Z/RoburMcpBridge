@@ -1,10 +1,10 @@
 # Отчёт 37 — v0.4.5: MessageException от mkitem → MODEL_CREATE_FAILED + Low-косметика
 
 **Файл:** `reports/37_BRIDGE_V045_MKITEM_CLASS139.md`
-**Дата:** 2026-11-17
-**ТЗ:** ТЗ_045 (основание — аудит v0.4.4-fix + декомпиляция Class139.cs, host-реализация mkitem, сессия 2026-11-17)
+**Дата:** 2026-11-17/18 (v0.4.5-fix — 2026-11-18)
+**ТЗ:** ТЗ_045 (основание — аудит v0.4.4-fix + декомпиляция Class139.cs, host-реализация mkitem, сессия 2026-11-17) + v0.4.5-fix (аудит релиза v0.4.5)
 **Машина:** Windows 11, Robur edu 16.0.62.12, .NET SDK 8.0.428
-**Коммит:** `20862db` (код + реестры), `<hash>` (отчёт 37)
+**Коммиты:** `20862db` (v0.4.5 код + реестры), `<hash>` (v0.4.5-fix: перенос M-64 в Module.cs + тесты + доки), `<hash>` (отчёт 37)
 
 ---
 
@@ -24,7 +24,7 @@ mkitem) + три Low аудита v0.4.4-fix. Объём ~40 строк кода
 
 | ID | Severity | Суть | Файл | Evidence |
 |---|---|---|---|---|
-| M-64 | Medium | MessageException от mkitem/mkfolder для `bridge_project_create_model`/`bridge_project_create_folder` → `MODEL_CREATE_FAILED`/`ModelCreateFailed`, не `COMMAND_LOCKED_OR_REJECTED`; прочие uid — прежний код | BridgeServer.cs (ClassifyExecutionException, ветка `uid == create_model/create_folder`) | `Code inspection (bridge)` + `Automated test (C# unit)` (Test_V045_MessageExceptionFromMkitem ×3: model/folder → MODEL_CREATE_FAILED, bridge_status → COMMAND_LOCKED_OR_REJECTED) |
+| M-64 | Medium | MessageException от mkitem/mkfolder для `bridge_project_create_model`/`bridge_project_create_folder` → `MODEL_CREATE_FAILED`/`ModelCreateFailed`, не `PLUGIN_EXECUTION_FAILED`/`COMMAND_LOCKED_OR_REJECTED`. **v0.4.5-fix**: ветка `uid` в `ClassifyExecutionException` НЕДОСТИЖИМА в проде (Robur оборачивает исключения [cmd] в `Exception0("Plugin executing exception: ...")`) — перехват перенесён в `Module.cs`: флаг `inHostCreate` вокруг вызова PluginCoreOps + `ProjectArgs.TryFindMessageException` (цепочка InnerException и BaseType, по имени типа) → `ProjectError` ПОСЛЕ orphan-cleanup (ProjectError из [cmd] не оборачивается Exception0; EndUpdate в finally работает как раньше); ветка uid в классификаторе убрана (MessageException вне mkitem/mkfolder — стабильно `COMMAND_LOCKED_OR_REJECTED`) | Module.cs (ProjectCreateModelCore/ProjectCreateFolderCore), ProjectArgs.cs (TryFindMessageException), BridgeServer.cs (откат uid-ветки) | `Code inspection (bridge)` + `Automated test (C# unit)` (Test_V045_MessageExceptionFromMkitem: TryFindMessageException прямой/обёрнутый Exception0-стиль/негатив + классификатор вне mkitem) + `Live (probe)` (дубль DTM в КОРНЕ → `MODEL_CREATE_FAILED`, не PLUGIN_EXECUTION_FAILED) |
 | M-65 (L-1) | Low | `_parse`: `{"protocolVersion": true}` отклоняется (`True == 1` в Python проходил проверку) | robur_mcp/bridge_client.py | `Code inspection (client)` + `Automated test (pytest)` (test_protocol_version_true_is_protocol_error) |
 | M-66 (L-2) | Low | `ErrorTypeForCode`: `INVALID_ARGS` → `InvalidArguments`, `BRIDGE_UNAVAILABLE` → `BridgeUnavailable` | BridgeServer.cs | `Code inspection (bridge)` + `Automated test (C# unit)` (Test_L3 +2 кейса) |
 | M-67 (L-3) | Low | `Process.GetCurrentProcess()` в `using` в PublishEntry (native-handle StartTime не висит до финализатора; StartTime-fallback сохранён) | RegistryManager.cs | `Code inspection (bridge)` (тест не нужен по ТЗ) |
@@ -39,33 +39,36 @@ PluginCoreOps (хостовое поведение, задокументиров
 GetProcessTimes P/Invoke (DST), NOT_COVERED-пункты (M-12 live, M-37, M-31 live, H-пред
 live, M-49 live, Rail project_*).
 
-## 3. Verification (прогоны 2026-11-17, pid 16876)
+## 3. Verification (финальные прогоны v0.4.5-fix, 2026-11-18)
 
 | Проверка | Команда / источник | Результат | Evidence |
 |---|---|---|---|
-| Сборка моста | `dotnet build RoburMcpBridge.csproj -c Debug` | 0/0 (DLL 0.4.5 в `Out\Bin`, баннеры 12 × v0.4.5 — check_banners OK) | `Automated` |
+| Сборка моста | `dotnet build RoburMcpBridge.csproj -c Debug` | 0/0 (DLL 0.4.5-fix в `Out\Bin`, баннеры 12 × v0.4.5 — check_banners OK) | `Automated` |
 | Сборка тестов | `dotnet build ProjectToolsTests.csproj -c Debug` | 0/0 | `Automated` |
-| C# unit | `ProjectToolsTests.exe` | **102/102 PASSED** (97 + Test_V045 ×3 + L3 +2) | `Automated test (C# unit)` |
+| C# unit | `ProjectToolsTests.exe` | **107/107 PASSED** (102 + TryFindMessageException ×3 + классификатор вне mkitem + IDictionary key-bytes ×2 + ResolveTemplate без .zip ×2, −старый V045 ×3) | `Automated test (C# unit)` |
 | pytest | `python -m pytest test_transport_w12.py test_bridge_client.py test_server.py -q` | **70 passed** (+protocolVersion:True) | `Automated test (pytest)` |
 | Live A1 | `tests/pipe_integration_client.py` | PASSED (BridgeVersion **0.4.5**) | `Live (probe)` |
-| Live struct | `tests/python/project_struct_probe.py` | **53/53 PASSED** (close-уборка: closed=1, savedModels в записях, opened=false) | `Live (probe)` |
+| Live struct | `tests/python/project_struct_probe.py` | **PASSED 100%** — включая живое подтверждение M-64: дубль DTM в КОРНЕ (`folder_pathid=""`, имя повторно) → `MODEL_CREATE_FAILED` (не PLUGIN_EXECUTION_FAILED/COMMAND_LOCKED_OR_REJECTED); close-уборка: closed=1, savedModels в записях, opened=false | `Live (probe)` |
 | Live e2e | `tests/python/mcp_e2e_probe.py` | **19/19 PASSED** | `Live (probe)` |
 
-Примечание: первый офлайн-прогон unit показал 98/102 — тесты грузили СТАРЫЙ DLL из
-`Out\Bin` ( Robur держал файл, новая сборка уходила в `-o <tmp>`); после подкладки
-свежей DLL в bin тестов — 102/102. Ничего в коде не менялось, причина — stale-сборка.
+Примечание (v0.4.5 → v0.4.5-fix): первый офлайн-прогон unit v0.4.5 показал 98/102 —
+тесты грузили СТАРЫЙ DLL из `Out\Bin` (Robur держал файл, сборка уходила в `-o <tmp>`);
+после подкладки свежей DLL в bin тестов — 102/102. Аудит v0.4.5 additionally выявил:
+ветка `MessageException` в `ClassifyExecutionException` недостижима в проде — закрыто
+переносом в Module.cs (v0.4.5-fix).
 
 ## 4. Реестры по Class139.method_24 (Decompilation 16.0.62.12)
 
-- **M12** — «NOT_COVERED (анализ)» → **PASSED (Code inspection) + NOT_COVERED (live)**:
-  orphan-window подтверждён (Add → UnlockWrite/UpdateModelsMasterStatus в finally →
-  MessageException); bridge-side diff (RemoveNewChildren, M23) реально ловит.
+- **M12** — единый статус **NOT_COVERED** (требование — живой негативный путь; текст
+  с evidence Class139.method_24 сохранён, PASSED-инспекция orphan-diff учтена в M23 —
+  согласовано с аудит-замечанием о несогласованности).
 - **M13** — +evidence: mkitem идемпотентен для folder, MessageException для файлов
   (`sFileExists`) — объясняет dedup-цикл до mkitem.
 - **M18** — +evidence: dedup-цикл в корне промахивается (root Uri = файл проекта,
-  FindModelFromFullPath) → `MessageException("file exists")` → с v0.4.5
+  FindModelFromFullPath) → `MessageException("file exists")` → с v0.4.5-fix
   `MODEL_CREATE_FAILED` (отчёт 30 §3 подтверждён декомпиляцией).
 - **M23** — +evidence Class139 (orphan-window).
+- **M-64** — обновлён: реализация Module.cs/ProjectArgs.cs (v0.4.5-fix), +Live.
 - **PROTOCOL.md**: `MODEL_CREATE_FAILED` дополнен (MessageException-ветка); новый
   подраздел «Dedup в корне не работает» с практическим правилом для агентов.
 - **INSTALL.md**: гонка Start/ProcessExit — «won't fix, документировано» (вместо

@@ -1439,19 +1439,12 @@ namespace RoburMcpBridge
 
             if (HasTypeInHierarchy(executionEx, "MessageException"))
             {
-                // ТЗ v0.4.5 M-1 (Class139.method_24): mkitem/mkfolder бросает
-                // MessageException при сбое создания (ФС, редактор, sFileExists,
-                // UnlockWrite/UpdateModelsMasterStatus в finally) — для create_model/
-                // create_folder это MODEL_CREATE_FAILED (тип валиден, лицензия не отказ),
-                // не COMMAND_LOCKED_OR_REJECTED. Orphan-cleanup не тронут: внешний catch
-                // в CreateModelCore/CreateFolderCore видит исключение и created == null.
-                if (uid == "bridge_project_create_model" || uid == "bridge_project_create_folder")
-                {
-                    code = "MODEL_CREATE_FAILED";
-                    type = "ModelCreateFailed";
-                    message = TruncateText(exMsg, 2000);
-                    return;
-                }
+                // ТЗ v0.4.5-fix M-64: uid-ветка убрана — MessageException от mkitem/mkfolder
+                // НЕДОСТИЖИМ здесь (Robur оборачивает исключения [cmd] в Exception0
+                // "Plugin executing exception:"), перехват перенесён в Module.cs
+                // (ProjectCreateModelCore/ProjectCreateFolderCore + TryFindMessageException).
+                // MessageException вне mkitem/mkfolder (например, в BeginUpdate) —
+                // стабильно COMMAND_LOCKED_OR_REJECTED.
                 code = "COMMAND_LOCKED_OR_REJECTED";
                 type = "CommandLockedOrRejected";
                 message = TruncateText(exMsg, 2000);
