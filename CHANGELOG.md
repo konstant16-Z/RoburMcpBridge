@@ -5,13 +5,88 @@
 [TRANSPORT_TESTS.md](plugin-registry/RoburMcpBridge/TRANSPORT_TESTS.md),
 [LIFECYCLE_TESTS.md](plugin-registry/RoburMcpBridge/LIFECYCLE_TESTS.md)).
 
-## v0.4.5 (2026-11-17) — MessageException от mkitem → MODEL_CREATE_FAILED + Low-косметика (ТЗ_045, [отчёт 37](reports/37_BRIDGE_V045_MKITEM_CLASS139.md))
+## v0.4.6 (2026-11-18) — аудит v0.4.5-fix: Stop/Start гонка, COMPLETED-семантика async, строгие типы (отчёт 38)
 
-- **M-1 (Medium)**: `ClassifyExecutionException` — `MessageException` (mkitem/mkfolder:
+### CRITICAL
+- **C1**: `Stop()` — если bootstrap-поток не завершился за 3000 мс (длинный синхронный
+  Execute), cts больше не диспозится и `_bootstrapThread` не сбрасывается (exited-guard):
+  живой `ServerLoopAsync` не падает с ObjectDisposedException, повторный `Start()` не
+  плодит второй пайп-луп. Владение cts передано в finally `BootstrapAndServe`.
+- **C2**: async-сбой санитайзера (`RESULT_SERIALIZATION_FAILED`) отдаёт
+  `executionState: COMPLETED` (команда реально выполнилась — как в sync; `job.ExecutionState`
+  теперь читается `SerializeJobStatus`, раньше было write-only поле).
+- **C3**: `HandleRequest` — строгие типы: `protocolVersion`/`timeoutMs` принимаются только
+  int/long (`Convert.ToInt32` принимал bool/string/дробные; симметрично L-1 v0.4.5).
+- **C4**: `robur_get_active_project` — `timeout_ms=10000` согласован с `read_timeout=15 с`
+  (раньше 240000: после BridgeOutcomeUnknown `_executeBusy` держался до 4 минут →
+  BRIDGE_BUSY на повторных вызовах).
+
+### WARNING
+- **W5**: `WaitForPipeDrain()` удалён из `ProcessClientAsync` — синхронный FlushFileBuffers
+  без таймаута ставил весь пайп-сервер навечно, если клиент не вычитал ответ (локальный DoS).
+- **W6**: `UiDispatcher.Post` при OperationCanceledException возвращает `CANCELED` (не
+  бросает) — ветка CLIENT_DISCONNECTED в HandleRequest стала достижимой.
+- **W7**: `list_commands` — OperationCanceledException не глотается (остановка моста), прочие
+  сбои GetTasks → честный UI_BUSY (раньше — ложный «ok, пустой каталог»); мёртвый
+  catch (TimeoutException) удалён.
+- **W8**: санитайзер — ключ IDictionary без `ToString()` на CAD-объекте (строка/примитив/
+  Guid/Enum → значение, остальное → `[Тип]`; PROTOCOL-инвариант), усечение ключа по
+  MaxStringLength; Array/IList не дублируют `[Truncated]`.
+- **W9**: `CleanupDeadEntries` — временные IOException/UnauthorizedAccess больше НЕ
+  переименовывают валидный `<pid>.json` живого экземпляра в `.corrupt.*`.
+- **W10**: 5 методов с `InvalidOperationException("application host is not available")` →
+  `BridgeUnavailableException` → `BRIDGE_UNAVAILABLE` (было `PLUGIN_EXECUTION_FAILED`).
+- **W11**: `project.Model == null` — проверки в list_models (не завышать total) и
+  create_model/create_folder (не передавать null в PluginCoreOps).
+- **W12**: `--pid`/`--pipe` — mutually exclusive; `--pid <= 0` → parser.error.
+
+### SMELL / реестры / тесты
+- Реестры: один статус на ID (ТЗ_037 §2.5.5) в M23/M31/M35/M38/M49/M60; M-64..M-67 → M64..M67;
+  M39 — L-12 (REPLACED BY M48) с корректной формулировкой регрессии; LIFECYCLE LC6 →
+  NOT_COVERED (accepted limitation), LJ4 файл-референс, R7 +автотест; TRANSPORT шапка.
+- Тесты: struct-проба +живое подтверждение; transport — сверка аргументов CancelIo/CloseHandle/
+  ms, ветки partial write/written==0/ERROR_MORE_DATA/received==0/received>MAX; server —
+  согласованность таймаутов get_active, happy-path bridge_status/open_project/create_project/
+  create_folder, FakeBridge пишет read_timeout.
+- Доки/мелкий код: INSTALL «Проверено на» актуализировано (edu v0.4.5), PROTOCOL TTL/
+  BAD_REQUEST(пустой jobId)/PROJECT_CREATE_FAILED(CreateDirectory), server.py шапка без
+  «НЕ ЗАПУСКАЛСЯ» + savedModels в docstring close_project, BridgeLog lock по приватному
+  объекту (не typeof), SanitizeItemName без недостижимой проверки пробела, идемпотентное
+  попадание create_folder без транзакции, BridgeConfig без unused using.
+
+- Верификация: сборка 0/0, C# unit **107/107**, pytest **78**, live — см. отчёт 38.
+
+## v0.4.6 (2026-11-19) — аудит v0.4.5-fix: Stop/Start гонка, COMPLETED-семантика async, строгие типы ([отчёт 38](reports/38_BRIDGE_V046_AUDIT_45FIX.md))
+
+Кратко: **C1** Stop()/bootstrap — exited-guard (CTS-dispose/_bootstrapThread только при выходе потока,
+владение dispose в finally BootstrapAndServe); **C2** async sanitizer-сбой отдаёт COMPLETED
+(job.ExecutionState читается SerializeJobStatus); **C3** protocolVersion/timeoutMs — только int/long;
+**C4** get_active timeout_ms=10000 (согласован с read_timeout=15 c). WARNING: WaitForPipeDrain удалён
+(локальный DoS), UiDispatcher.Post возвращает CANCELED, list_commands — честный UI_BUSY/остановка,
+санитайзер — ключи без ToString()/усечение с суррогатной проверкой/без дубля [Truncated],
+CleanupDeadEntries не портит живые записи при I/O-ошибке, BridgeUnavailableException ×5,
+project.Model == null, --pid/--pipe mutually exclusive + pid>0. SMELL: реестры (один статус на ID,
+M64..M67, M39 по L-12), LIFECYCLE LC6/LJ4/R7, TRANSPORT шапка, INSTALL «Проверено на» + editions
+wording, PROTOCOL TTL/BAD_REQUEST/PROJECT_CREATE_FAILED, server.py шапка/savedModels,
+BridgeLog BridgeTraceLock, идемпотентный create_folder без транзакции, BridgeConfig.CurrentPid.
+Верификация: сборка 0/0, C# unit **107/107**, pytest **78**, live A1/struct 55/55/e2e 19/19
+(BridgeVersion 0.4.6).
+
+ — MessageException от mkitem → MODEL_CREATE_FAILED + Low-косметика (ТЗ_045 + v0.4.5-fix, [отчёт 37](reports/37_BRIDGE_V045_MKITEM_CLASS139.md))
+
+- **M-1 (Medium, перенесён в v0.4.5-fix)**: `MessageException` (mkitem/mkfolder:
   `sFileExists`, сбой UnlockWrite/UpdateModelsMasterStatus в finally — Class139.method_24)
-  для `bridge_project_create_model`/`bridge_project_create_folder` классифицируется как
-  `MODEL_CREATE_FAILED`/`ModelCreateFailed`, не `COMMAND_LOCKED_OR_REJECTED`. Orphan-cleanup
-  не тронут (внешний catch видит исключение, `created == null` → RemoveNewChildren).
+  для `bridge_project_create_model`/`bridge_project_create_folder` →
+  `MODEL_CREATE_FAILED`/`ModelCreateFailed`, не `PLUGIN_EXECUTION_FAILED`/
+  `COMMAND_LOCKED_OR_REJECTED`. **v0.4.5-fix**: перехват перенесён из
+  `ClassifyExecutionException` (там ветка недостижима — Robur оборачивает исключения
+  [cmd] в `Exception0("Plugin executing exception: ...")`) в `Module.cs`
+  (`ProjectCreateModelCore`/`ProjectCreateFolderCore`): флаг `inHostCreate` вокруг вызова
+  PluginCoreOps + `ProjectArgs.TryFindMessageException` (цепочка InnerException и BaseType,
+  по имени типа — сборка хоста не референсится) → `ProjectError` после orphan-cleanup
+  (ProjectError из [cmd] НЕ оборачивается Exception0; orphan-cleanup и EndUpdate работают
+  как раньше). Классификатор вне mkitem/mkfolder — стабильно
+  `COMMAND_LOCKED_OR_REJECTED`.
 - **L-1**: `bridge_client._parse` — `{"protocolVersion": true}` отклоняется (bool; `True == 1`
   в Python раньше проходил проверку) → `BridgeProtocolError`.
 - **L-2**: `ErrorTypeForCode`: `INVALID_ARGS` → `InvalidArguments`,
@@ -21,13 +96,19 @@
 - **won't fix**: гонка `Start()`/`ProcessExit` — переформулирована в INSTALL.md как known
   limitation (v0.4.4-fix #5 частично закрывает token-проверками; остаточное окно —
   микросекунда между `new Thread(...)` и `Start()`).
-- **Реестры (Class139.cs evidence, Decompilation 16.0.62.12)**: M12 — orphan-window
-  подтверждён (PASSED Code inspection; live NOT_COVERED), M13/M18/M23 — evidence
+- **Реестры (Class139.cs evidence, Decompilation 16.0.62.12)**: M12 — единый статус
+  **NOT_COVERED** (требование про живой негативный путь; orphan-window подтверждён
+  декомпиляцией, PASSED-инспекция учтена в M23), M13/M18/M23 — evidence
   Class139.method_24 (mkitem идемпотентен для folder, бросает MessageException для
   файлов; dedup-цикл в корне промахивается — root Uri = файл проекта); новые
-  M-64/M-65/M-66/M-67.
-- Верификация: сборка 0/0, C# unit **102/102** (+Test_V045_MessageExceptionFromMkitem ×3,
-  L3 +2 кейса), pytest **70** (+test_protocol_version_true_is_protocol_error); live — см. отчёт 37.
+  M-64 (перенос)/M-65/M-66/M-67.
+- **Доп. unit-тесты v0.4.5-fix**: Test_V045_Sanitize_DictionaryBytesBudget (100×10KiB
+  ключей IDictionary → бюджет по keyStr), Test_V045_ResolveTemplate_RelativeWithoutExtension
+  (`sub\Road` → `sub\Road.zip`; провал к cwd исключён). server.py INSTRUCTIONS/
+  docstring: дедуп `<name>(1)` — внутри папок; занятое имя в КОРНЕ → `MODEL_CREATE_FAILED`.
+  Live (struct-проба): дубль в корне → `MODEL_CREATE_FAILED` (живое подтверждение M-64).
+- Верификация: сборка 0/0, C# unit **107/107**, pytest **70**
+  (+test_protocol_version_true_is_protocol_error); live — см. отчёт 37.
 
 ## v0.4.4 (2026-11-16) — аудит v0.4.3 (ТЗ_044, отчёт 35)
 

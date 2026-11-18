@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeLog (v0.4.5; журнал bridge.log (без изменений с ТЗ_038))
+// RoburMcpBridge — BridgeLog (v0.4.6; журнал bridge.log; W15: BridgeTraceLock вместо typeof)
 using System;
 using System.Diagnostics;
 using System.Globalization;
@@ -63,6 +63,10 @@ namespace RoburMcpBridge
         private static readonly string FilePath =
             System.IO.Path.Combine(System.IO.Path.GetTempPath(), "roburmcp-bootstrap.log");
 
+        // ТЗ v0.4.6 W15: приватный lock-объект вместо lock(typeof(BridgeTrace)) —
+        // блокировка по Type захватывает замок типа для ВСЕХ кода в процессе
+        private static readonly object BridgeTraceLock = new object();
+
         // Трассировка включается только по ROBUR_MCP_TRACE=1, чтобы не писать файл в TEMP
         // при обычной работе; штатные этапы пишутся в bridge.log через BridgeLog.
         private static readonly bool Enabled =
@@ -73,13 +77,13 @@ namespace RoburMcpBridge
             if (!Enabled) return;
             // ТЗ v0.4.4 L-11: AppendAllText под lock — параллельные потоки (bootstrap,
             // UI-команды) иначе перемешивали строки трассировки
-            lock (typeof(BridgeTrace))
+            lock (BridgeTraceLock)
             {
                 try
                 {
                     System.IO.File.AppendAllText(FilePath,
                         DateTime.Now.ToString("o", CultureInfo.InvariantCulture)
-                        + " [" + Process.GetCurrentProcess().Id + "] " + stage + Environment.NewLine);
+                        + " [" + BridgeConfig.CurrentPid + "] " + stage + Environment.NewLine);
                 }
                 catch { }
             }

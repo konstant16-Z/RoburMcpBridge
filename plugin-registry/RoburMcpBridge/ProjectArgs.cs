@@ -1,4 +1,4 @@
-// RoburMcpBridge — ProjectArgs (v0.4.5; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
+// RoburMcpBridge — ProjectArgs (v0.4.6; project_* tools: ТЗ_039 + аудиты; перечисление дерева —
 // ModelProject.GetModelIds(), ТЗ v0.4.0: GetChilds контейнеров наполняется лениво из SoftReferences
 // и у свежесозданных/незагруженных папок пуст — наблюдение приёмки v0.3.9 и отчёт 31)
 using System;
@@ -257,9 +257,10 @@ namespace RoburMcpBridge
                 return "name contains ':' (would be parsed as pathid)";
             }
 
-            if (clean.EndsWith(".") || clean.EndsWith(" "))
+            // ТЗ v0.4.6 W15: EndsWith(" ") удалён — недостижим после clean = name.Trim()
+            if (clean.EndsWith("."))
             {
-                return "name must not end with '.' or space";
+                return "name must not end with '.'";
             }
 
             foreach (char ch in Path.GetInvalidFileNameChars())

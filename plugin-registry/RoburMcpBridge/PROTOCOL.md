@@ -159,7 +159,8 @@
 * Неизвестный или протухший jobId → `{"status":"error","error":{"code":"JOB_NOT_FOUND",
   "type":"JobNotFound","message":"unknown or expired jobId"},"executionState":null}`.
 * **TTL:** завершённые (DONE/ERROR) хранятся 60 минут (`BridgeConfig.AsyncJobTtlMs`)
-  после CompletedUtc, затем лениво удаляются при очередном job_status; незавершённые
+  после CompletedUtc, затем лениво удаляются при очередном job_status И при регистрации
+  новой async-задачи (StartAsyncJob, v0.4.6 — уточнение); незавершённые
   (QUEUED/RUNNING) не удаляются, пока жив мост.
 * Параллельные async-задачи не ограничиваются явным лимитом: UI-очередь сериализует
   выполнение (одна команда в UI за раз), остальные ждут с state=QUEUED.
@@ -231,7 +232,7 @@
 
 | Код | Когда |
 |---|---|
-| `BAD_REQUEST` | корень не объект; отсутствует/пуст `requestId`; отсутствует/не целое `protocolVersion`; отсутствует/пустой `action`; отсутствует `uid` в execute (Б8) |
+| `BAD_REQUEST` | корень не объект; отсутствует/пуст `requestId`; отсутствует/не целое `protocolVersion` (v0.4.6 — bool/string/дробные отклоняются); отсутствует/пустой `action`; отсутствует `uid` в execute; пустой/не-строковый `jobId` в job_status (Б8) |
 | `UNKNOWN_ACTION` | `action` не входит в список известных |
 | `PROTOCOL_VERSION_MISMATCH` | `protocolVersion != 1` |
 | `INVALID_JSON` | кадр не разбирается как JSON |
@@ -242,8 +243,7 @@
 | `PROJECT_NOT_FOUND` | **Только bridge-команды** `bridge_project_*` (v0.4.0 L5: scope по префиксу UID — для generic `[cmd]` `FileNotFoundException` → `PLUGIN_EXECUTION_FAILED`): через `FileNotFoundException` в sync-классификаторе либо через структурированную ошибку `{status:"error", code:"PROJECT_NOT_FOUND"}` в async |
 | `PROJECT_NOT_OPENED` | **project_* tools (v0.3.9)**: команда требует открытый модельный проект, а `ActiveProject` отсутствует/не `ModelProject` (Robur на стартовой странице). Сначала `bridge_project_open`/`bridge_project_create` |
 | `PROJECT_OPEN_FAILED` | **`bridge_project_open` (v0.4.0 M4)**: `openfile` вернул null |
-| `PROJECT_CREATE_FAILED` | **`bridge_project_create` (v0.4.0 M4)**: `CreateProject` вернул null |
-| `PROJECT_NOT_TRUSTED` | **open/create (v0.3.5/v0.4.0 M3)**: папка/файл вне доверенных хранилищ (`FileManager.HasDrive`); применён и к `bridge_project_open` |
+| `PROJECT_CREATE_FAILED` | **`bridge_project_create` (v0.4.0 M4)**: `CreateProject` вернул null; сбой `Directory.CreateDirectory` (v0.4.3-патч L-2, живой отказ ФС — NOT_COVERED M-49)|| `PROJECT_NOT_TRUSTED` | **open/create (v0.3.5/v0.4.0 M3)**: папка/файл вне доверенных хранилищ (`FileManager.HasDrive`); применён и к `bridge_project_open` |
 | `ITEM_NOT_FOUND` | **project_* tools (v0.3.9)**: `activate_item`/`create_model`/`create_folder` — аргумент не разрешился ни в pathid, ни в имя узла |
 | `ITEM_AMBIGUOUS` | **project_* tools (v0.3.9/v0.4.0 H1)**: аргумент-имя совпал у нескольких узлов дерева — использовать pathid из `bridge_project_list_models` (ветка достижима: поиск возвращает null при >1 совпадений) |
 | `ACTIVATE_FAILED` | **`bridge_project_activate_item` (v0.4.0 M5)**: `activate` вернул false, а fallback `open` не подтвердил активацию; с v0.4.4 (L-19) — ВСЕГДА ошибка при неподтверждённой активации (раньше возвращался ok с `activated:false, via:"opened"`; модель могла быть открыта — проверять через `list_models`) |

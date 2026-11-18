@@ -1,4 +1,4 @@
-// RoburMcpBridge — RegistryManager (v0.4.5; реестр экземпляров (PublishEntry -> bool, повторы H3))
+// RoburMcpBridge — RegistryManager (v0.4.6; реестр экземпляров (PublishEntry -> bool, повторы H3))
 using System.ComponentModel;
 using System;
 using System.Collections.Generic;
@@ -25,7 +25,7 @@ namespace RoburMcpBridge
 
         private static string GetRegistryPath()
         {
-            return Path.Combine(GetRegistryDir(), Process.GetCurrentProcess().Id + ".json");
+            return Path.Combine(GetRegistryDir(), BridgeConfig.CurrentPid + ".json");
         }
 
         /// <summary>
@@ -118,7 +118,7 @@ namespace RoburMcpBridge
             try
             {
                 string dir = GetRegistryDir();
-                int selfPid = Process.GetCurrentProcess().Id;
+                int selfPid = BridgeConfig.CurrentPid;
 
                 foreach (string file in Directory.GetFiles(dir, "*.json"))
                 {
@@ -178,8 +178,20 @@ namespace RoburMcpBridge
                             try { File.Delete(file); } catch { }
                         }
                     }
+                    catch (IOException)
+                    {
+                        // ТЗ v0.4.6 W9: временная ошибка I/O (конкурентное чтение, блокировка
+                        // антивирусом) — НЕ переименовываем валидный файл живого экземпляра
+                        BridgeLog.Warn("cleanup: transient I/O on " + Path.GetFileName(file) + " — skipped");
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // ТЗ v0.4.6 W9: нет доступа — файл живого экземпляра не трогаем
+                        BridgeLog.Warn("cleanup: access denied on " + Path.GetFileName(file) + " — skipped");
+                    }
                     catch (Exception)
                     {
+                        // битый JSON / чужой формат — в .corrupt.*
                         RenameCorrupt(file);
                     }
                 }

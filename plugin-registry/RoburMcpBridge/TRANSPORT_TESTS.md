@@ -1,6 +1,6 @@
 # TRANSPORT_TESTS.md — реестр транспорта (Win32 overlapped, Pipe framing/request-per-connection)
 
-**Дата:** 2026-11-12 (v0.3.8.1, отчёты 26–27)
+**Дата:** 2026-11-12 (v0.3.8.1, отчёты 26–27; актуализирован до v0.4.4-fix / 2026-11-16 — W5–W7, T-1; v0.4.6 / 2026-11-18 — аргумент-проверки и ветки _write/_read)
 **Правило статуса:** PASSED / NOT_COVERED / MANUAL / NOT_RUN / MOVED — по одному на ID; тип доказательства указывается отдельно.
 **Смежные реестры:** [TESTS.md](TESTS.md) — M/N/A/U; [LIFECYCLE_TESTS.md](LIFECYCLE_TESTS.md) — LC/LJ/R.
 

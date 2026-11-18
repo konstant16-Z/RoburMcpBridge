@@ -1,7 +1,6 @@
-// RoburMcpBridge — BridgeConfig (v0.4.5; аудиты по ТЗ v0.4.1/0.4.2)
+// RoburMcpBridge — BridgeConfig (v0.4.6; аудиты по ТЗ v0.4.1/0.4.2)
 using System.Diagnostics;
 using System.Text;
-using System.Web.Script.Serialization;
 
 
 
@@ -9,8 +8,12 @@ namespace RoburMcpBridge
 {
     internal static class BridgeConfig
     {
-        public static readonly string PipeName = "Topomatic.RoburMcpBridge." + Process.GetCurrentProcess().Id + ".v1";
-        public const string BridgeVersion = "0.4.5";
+        // ТЗ v0.4.6-fix SMELL 8: pid кешируется один раз — GetCurrentProcess()
+        // открывает нативный handle на каждый вызов
+        public static readonly int CurrentPid = Process.GetCurrentProcess().Id;
+
+        public static readonly string PipeName = "Topomatic.RoburMcpBridge." + CurrentPid + ".v1";
+        public const string BridgeVersion = "0.4.6";
         public const int ProtocolVersion = 1;
         public const int MaxMessageBytes = 1024 * 1024;
         public const int MaxArgs = 64;

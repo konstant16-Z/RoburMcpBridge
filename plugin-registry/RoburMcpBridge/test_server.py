@@ -29,7 +29,9 @@ class FakeBridge:
 
     def call(self, action, *, uid=None, args=None, diagnostic=False, read_timeout=None, timeout_ms=None, async_=False, job_id=None):
         self.calls.append((action, uid, args))
-        self.kwargs.append({"async_": async_, "job_id": job_id, "timeout_ms": timeout_ms})
+        # ТЗ v0.4.6 SMELL 14: read_timeout в kwargs — проверка согласованности таймаутов (CRITICAL 4)
+        self.kwargs.append({"async_": async_, "job_id": job_id, "timeout_ms": timeout_ms,
+                            "read_timeout": read_timeout})
         result = self._handler(action, uid, args)
         if self.wrap_in_envelope and action == "execute" and not async_:
             # без мутации исходного словаря: value/valueType/serializationStatus
@@ -175,6 +177,10 @@ async def test_project_tools_pass_uid_and_args():
         ("execute", "bridge_project_create_model", [":Модели", "dtm", "ЦММ1"]),
         ("execute", "bridge_project_create_folder", [None, "Папка"]),
     ]
+    # ТЗ v0.4.6 SMELL 14: timeout_ms доходит согласованно (get_active — 10000,
+    # project-команды — PROJECT_TIMEOUT_MS 240000); раньше несогласованность пропускалась
+    assert bridge.kwargs[0]["timeout_ms"] == 10000
+    assert all(kw["timeout_ms"] == 240000 for kw in bridge.kwargs[1:])
     # ТЗ v0.4.4 T-2: данные ответа моста доходят до тулзы
     assert not any(r.is_error for r in (active, models, models_dtm, activated, saved, created, created2, folder))
     assert "rbproj" in text_of(active)
@@ -430,3 +436,45 @@ async def test_empty_and_whitespace_required_fields_are_tool_errors():
         name2 = await client.call_tool("robur_create_project", {"name": "  "})
     assert all(r.is_error for r in (job1, job2, path1, path2, name1, name2))
     assert bridge.calls == []
+
+
+@pytest.mark.anyio
+async def test_bridge_status_and_open_project_pass_args():
+    # ТЗ v0.4.6 SMELL 14: happy-path robur_bridge_status (ping) и robur_open_project
+    # (uid + путь + project-таймаут)
+    bridge = FakeBridge(ok({"status": "pong"}))
+    async with Client(build_server(bridge)) as client:
+        status = await client.call_tool("robur_bridge_status", {})
+        opened = await client.call_tool("robur_open_project", {"path": "C:\p\a.rbproj"})
+    assert bridge.calls[0] == ("ping", None, None)
+    assert bridge.calls[1] == ("execute", "bridge_project_open", ["C:\p\a.rbproj"])
+    assert bridge.kwargs[1]["timeout_ms"] == 240000
+    assert not status.is_error and not opened.is_error
+
+
+@pytest.mark.anyio
+async def test_create_project_and_folder_pass_full_params():
+    # ТЗ v0.4.6 SMELL 14: непустые folder/project_type/template и parent_pathid
+    # доходят до моста в правильном порядке
+    bridge = FakeBridge(ok({"status": "ok"}))
+    async with Client(build_server(bridge)) as client:
+        created = await client.call_tool("robur_create_project", {
+            "name": "road1", "folder": "C:\Projects", "project_type": "rbproj",
+            "template": "Road.zip"})
+        folder = await client.call_tool(
+            "robur_create_folder", {"name": " Папка ", "parent_pathid": ":Модели"})
+    assert bridge.calls[0] == ("execute", "bridge_project_create",
+                               ["road1", "C:\Projects", "rbproj", "Road.zip"])
+    assert bridge.calls[1] == ("execute", "bridge_project_create_folder", [":Модели", "Папка"])
+    assert not created.is_error and not folder.is_error
+
+
+@pytest.mark.anyio
+async def test_get_active_project_uses_consistent_timeouts():
+    # ТЗ v0.4.6 CRITICAL 4: timeout_ms = 10000 согласован с read_timeout = 15 с —
+    # иначе _executeBusy держался до 4 минут после BridgeOutcomeUnknown
+    bridge = FakeBridge(ok({"opened": False}))
+    async with Client(build_server(bridge)) as client:
+        await client.call_tool("robur_get_active_project", {})
+    assert bridge.kwargs[0]["timeout_ms"] == 10000
+    assert bridge.kwargs[0]["read_timeout"] == 15.0

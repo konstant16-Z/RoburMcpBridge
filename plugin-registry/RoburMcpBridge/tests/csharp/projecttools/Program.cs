@@ -726,6 +726,9 @@ namespace ProjectToolsTests
             // 1) Done: нормальная сериализация → COMPLETED
             var jobDone = new AsyncJobState { Envelope = new Dictionary<string, object>() };
             jobDone.State = AsyncJobState.Done;
+            // ТЗ v0.4.6 CRITICAL 2: executionState берётся из job.ExecutionState (раньше
+            // write-only поле игнорировалось и Done всегда давал COMPLETED)
+            jobDone.ExecutionState = AsyncJobState.ExecCompleted;
             string ok1 = serialize.Invoke(null, new object[] {
                 jobDone, "req-1", DateTime.UtcNow, false }) as string;
             Check("M-1 (v0.4.4): Done — сериализация содержит COMPLETED",
@@ -733,11 +736,14 @@ namespace ProjectToolsTests
 
             // 2) Done: циклическая ссылка в Envelope → Serialize бросает →
             //    RESULT_SERIALIZATION_FAILED с executionState COMPLETED и requestId
+            //    (санитайзер-сбой — команда РЕАЛЬНО выполнилась: v0.4.6 CRITICAL 2 —
+            //    StartAsyncJob ставит ExecCompleted в этой ветке)
             var jobBad = new AsyncJobState();
             jobBad.State = AsyncJobState.Done;
             var circular = new List<object>();
             circular.Add(circular);
             jobBad.Envelope = new Dictionary<string, object> { { "cyclic", circular } };
+            jobBad.ExecutionState = AsyncJobState.ExecCompleted;
             string bad1 = serialize.Invoke(null, new object[] {
                 jobBad, "req-2", DateTime.UtcNow, false }) as string;
             Check("M-1 (v0.4.4): Done — сбой сериализации -> RESULT_SERIALIZATION_FAILED/COMPLETED/req-2",

@@ -1,4 +1,4 @@
-// RoburMcpBridge — UiDispatcher (v0.4.5; UI-диспетчер (без изменений с ТЗ_038))
+// RoburMcpBridge — UiDispatcher (v0.4.6; W6: Post возвращает CANCELED при отмене токена)
 using System;
 using System.ComponentModel;
 using System.Runtime.ExceptionServices;
@@ -52,6 +52,13 @@ namespace RoburMcpBridge
         {
             T value = default(T);
             UiDispatchStatus status = Post(() => { value = func(); }, timeoutMs, token);
+            // ТЗ v0.4.6-fix CRITICAL 1: отмену репортим OperationCanceledException —
+            // иначе list_commands ловит её как BridgeUnavailableException → UI_BUSY
+            // (ложный ответ при остановке моста)
+            if (status == UiDispatchStatus.CANCELED)
+            {
+                throw new OperationCanceledException("UI dispatch canceled", token);
+            }
             if (status != UiDispatchStatus.COMPLETED)
             {
                 throw new BridgeUnavailableException("UI dispatch: " + status);
@@ -112,7 +119,11 @@ namespace RoburMcpBridge
             {
                 // Блокируем запуск, если UI-поток ещё не начал делегат.
                 Interlocked.CompareExchange(ref box.State, DispatchBox.Completed, DispatchBox.Pending);
-                throw;
+                // ТЗ v0.4.6 W6: отмену репортим статусом CANCELED (а не исключением) —
+                // иначе HandleRequest ловит её в общем catch и репортит FAILED вместо
+                // CLIENT_DISCONNECTED (ветки CANCELED/CLIENT_DISCONNECTED становились
+                // недостижимыми)
+                return UiDispatchStatus.CANCELED;
             }
 
             if (!signaled)

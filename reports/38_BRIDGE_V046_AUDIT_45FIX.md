@@ -1,0 +1,92 @@
+# Отчёт 38 — v0.4.6: аудит v0.4.5-fix (Stop/Start гонка, COMPLETED-семантика async, строгие типы, санитайзер-ключи)
+
+**Файл:** `reports/38_BRIDGE_V046_AUDIT_45FIX.md`
+**Дата:** 2026-11-19
+**ТЗ:** аудит релиза v0.4.5-fix (коммит `20862db`, отчёт 37) + v0.4.6-fix (аудит текста v0.4.6)
+**Машина:** Windows 11, Robur edu 16.0.62.12, .NET SDK 8.0.428
+**Коммиты:** `<hash>` (код v0.4.6), `<hash>` (отчёт 38)
+
+---
+
+## 1. Что сделано
+
+### CRITICAL
+
+| ID | Суть | Файл | Evidence |
+|---|---|---|---|
+| C1 | `Stop()`: если bootstrap-поток не завершился за 3000 мс — cts НЕ диспозится и `_bootstrapThread` НЕ сбрасывается (exited-guard): живой `ServerLoopAsync` не падает с ObjectDisposedException, повторный `Start()` не плодит второй пайп-луп. Владение `cts.Dispose()` передано единственному владельцу — finally `BootstrapAndServe`; переживший Stop() поток сам снимает себя с учёта (`_bootstrapThread = null` в finally) | BridgeServer.cs (Stop/BootstrapAndServe) | `Code inspection (bridge)` — unit-теста гонки нет (воспроизведение требует точного тайминга) |
+| C2 | async-сбой санитайзера (`RESULT_SERIALIZATION_FAILED`) отдаёт `executionState: COMPLETED` — команда реально выполнилась (sync-семантика); `job.ExecutionState` (раньше write-only) читается `SerializeJobStatus`: `State==Done \|\| ExecCompleted → COMPLETED` (дефолт −1 legacy-объектов не даёт FAILED) | BridgeServer.cs (StartAsyncJob, SerializeJobStatus) | `Code inspection (bridge)` + `Automated test (C# unit)` (M-1 фикстуры обновлены: `ExecutionState = ExecCompleted`) |
+| C3 | `HandleRequest`: строгие типы — `protocolVersion`/`timeoutMs` принимаются только int/long (`Convert.ToInt32` принимал bool/string/дробные); симметрично L-1 v0.4.5 | BridgeServer.cs (HandleRequest) | `Code inspection (bridge)` |
+| C4 | `robur_get_active_project`: `timeout_ms=10000` согласован с `read_timeout=15 с` (раньше 240000: после BridgeOutcomeUnknown `_executeBusy` держался до 4 минут → BRIDGE_BUSY) | robur_mcp/server.py | `Code inspection (client)` + `Automated test (pytest)` (test_get_active_project_uses_consistent_timeouts + kwargs-проверки в project_tools) |
+
+### WARNING
+
+| ID | Суть | Файл | Evidence |
+|---|---|---|---|
+| W5 | `WaitForPipeDrain()` удалён из `ProcessClientAsync` — синхронный FlushFileBuffers без таймаута ставил весь пайп-сервер навечно при клиенте, не вычитавшем ответ (локальный DoS) | BridgeServer.cs | `Code inspection (bridge)` |
+| W6 | `UiDispatcher.Post` при OperationCanceledException возвращает `CANCELED` (не бросает) → ветка CLIENT_DISCONNECTED в HandleRequest достижима; `Invoke<T>` при CANCELED бросает `OperationCanceledException` (v0.4.6-fix CRITICAL 1: иначе list_commands ловил её как BridgeUnavailableException → UI_BUSY) | UiDispatcher.cs | `Code inspection (bridge)` |
+| W7 | `list_commands`: OperationCanceledException не глотается (остановка моста), прочие сбои GetTasks → честный UI_BUSY (раньше ложный «ok, пустой каталог»); мёртвый `catch (TimeoutException)` удалён; дублирующие catch слиты (SMELL 6) | BridgeServer.cs | `Code inspection (bridge)` |
+| W8 | Санитайзер: ключ IDictionary — без `ToString()` на CAD-объекте (строка/примитив/**decimal**/Guid/Enum → значение, DateTime → «o», остальное → `[Тип]`); усечение строки/ключа — общий `TruncateStringSafe` с суррогатной проверкой на границе; Array/IList не дублируют `[Truncated]` | BridgeServer.cs | `Code inspection (bridge)` + `Automated test (C# unit)` (Test_V045_Sanitize_DictionaryBytesBudget ×2) |
+| W9 | `CleanupDeadEntries`: временные IOException/UnauthorizedAccess НЕ переименовывают валидный `<pid>.json` живого экземпляра в `.corrupt.*` | RegistryManager.cs | `Code inspection (bridge)` |
+| W10 | 5 методов с `InvalidOperationException("application host is not available")` → `BridgeUnavailableException` → `BRIDGE_UNAVAILABLE` (было `PLUGIN_EXECUTION_FAILED`) | Module.cs | `Code inspection (bridge)` |
+| W11 | `project.Model == null`: list_models не завышает total (пустой корень не добавляется); create_model/create_folder → `MODEL_CREATE_FAILED` вместо передачи null в PluginCoreOps | Module.cs | `Code inspection (bridge)` |
+| W12 | `--pid`/`--pipe` — mutually exclusive; `--pid <= 0` → parser.error (0 молча игнорировался, −1 уходил в поиск трубы) | robur_mcp/server.py | `Code inspection (client)` |
+
+### v0.4.6-fix (аудит текста v0.4.6)
+
+| # | Суть | Файл |
+|---|---|---|
+| fix 1 | Возврат `CANCELED` из `Post` сломал reachability: `Invoke<T>` при CANCELED бросает `OperationCanceledException` (list_commands честно репортит остановку), `WaitForUiReady` проверяет `readyStatus == CANCELED → return false` (без 500 мс-задержки) И временные ошибки UI снова глотаются (найдено live: «MainForm handle is not created yet» ронял bootstrap — catch восстановлен) | UiDispatcher.cs, BridgeServer.cs |
+| fix 2 | SerializeJobStatus: `State==Done \|\| ExecCompleted → COMPLETED` (legacy-объекты с дефолтом ExecutionState=−1 не дают ложный FAILED) | BridgeServer.cs |
+| fix 3 | Ключи IDictionary: decimal/DateTime — значения (IsPrimitive == false), DateTime «o»; усечение ключа — через `TruncateStringSafe` (суррогатная пара на границе) | BridgeServer.cs |
+| fix 4 | SMELL: cts dispose — единственный владелец finally BootstrapAndServe; `_bootstrapThread = null` в finally переживший поток; слияние дублирующих catch list_commands; create_folder — идемпотентное попадание без транзакции (existing-ветка → ранний return), удалены избыточные existingNode/existing; баннер-примечания BridgeLog/UiDispatcher актуализированы; `BridgeConfig.CurrentPid` (кешированный) вместо 5×`GetCurrentProcess().Id` | BridgeServer.cs, Module.cs, BridgeLog.cs, UiDispatcher.cs, BridgeConfig.cs, RegistryManager.cs |
+
+---
+
+## 2. Verification (прогоны 2026-11-19, pid 26036)
+
+| Проверка | Команда / источник | Результат | Evidence |
+|---|---|---|---|
+| Сборка моста | `dotnet build RoburMcpBridge.csproj -c Debug` | 0/0 (DLL 0.4.6 в `Out\Bin`; баннеры 12 × v0.4.6 — check_banners OK) | `Automated` |
+| Сборка тестов | `dotnet build ProjectToolsTests.csproj -c Debug` | 0/0 | `Automated` |
+| C# unit | `ProjectToolsTests.exe` | **107/107 PASSED** (M-1 фикстуры обновлены под C2; M-64b ×2; S10 ×2) | `Automated test (C# unit)` |
+| pytest | `python -m pytest test_transport_w12.py test_bridge_client.py test_server.py -q` | **78 passed** (+5 веток _write/_read, +happy-path/timeout-тесты server, +аргумент-проверки W1) | `Automated test (pytest)` |
+| Live A1 | `tests/pipe_integration_client.py` | PASSED (BridgeVersion **0.4.6**) | `Live (probe)` |
+| Live struct | `tests/python/project_struct_probe.py` | **55/55 PASSED** (включая M-64: дубль в корне → MODEL_CREATE_FAILED; close-уборка closed=1 + savedModels) | `Live (probe)` |
+| Live e2e | `tests/python/mcp_e2e_probe.py` | **19/19 PASSED** | `Live (probe)` |
+
+Поймано live-приёмкой: первый деплой v0.4.6 ронял bootstrap («MainForm handle is not created yet») —
+`WaitForUiReady` потерял catch временных ошибок UI при рефакторинге CANCELED; восстановлено, деплой
+повторён (см. v0.4.6-fix 1).
+
+---
+
+## 3. Реестры/доки (SMELL 13/15)
+
+- **TESTS.md**: один статус на ID (M23/M31/M35/M38/M49/M60 — live-аспекты в evidence);
+  M-64..M-67 → M64..M67; M39 — L-12 (REPLACED BY M48) с корректной формулировкой регрессии
+  (устаревшее «40K кириллицы → маркер» убрано — противоречило коду); шапка v0.4.5-fix →
+  v0.4.6 / 2026-11-18.
+- **LIFECYCLE_TESTS.md**: LC6 ACCEPTED LIMITATION → NOT_COVERED (accepted limitation в
+  evidence); LJ4 файл-референс Module.cs → BridgeConfig.cs/BridgeServer.cs; R7 +автотест
+  test_default_is_alive_different_start_time_is_dead.
+- **TRANSPORT_TESTS.md**: шапка актуализирована (v0.4.4-fix → v0.4.6).
+- **INSTALL.md**: таблица «Проверено на» — edu v0.3.8.1 → **v0.4.5/0.4.6**; удалена
+  «BLOCKED (лицензия)» формулировка (editions wording rule).
+- **PROTOCOL.md**: TTL — CleanupExpiredJobs также в StartAsyncJob; BAD_REQUEST +пустой
+  jobId +строгие типы protocolVersion; PROJECT_CREATE_FAILED +CreateDirectory-сбой.
+- **server.py**: шапка без «НЕ ЗАПУСКАЛСЯ. UNVERIFIED» (в проде с v0.3.7); docstring
+  robur_close_project +savedModels; INSTRUCTIONS — дедуп только в папках (корень →
+  MODEL_CREATE_FAILED).
+
+## 4. NOT_COVERED (осознанно, без изменений)
+
+M-12 live, M-37, M-31 live, M-35/H-пред live, M-49 live, mkitem-инъекция,
+ProjectModel.GetChilds, Rail project_*, C1 (unit-тест гонки Stop/Start), DST fall-back,
+ротация bridge.log, rmitem.
+
+## 5. Вердикт
+
+v0.4.6 — PASSED по DoD: build 0/0, C# 107/107, pytest 78, live A1/struct 55/55/e2e 19/19
+на BridgeVersion 0.4.6. Все 4 CRITICAL и 8 WARNING аудита v0.4.5-fix закрыты или
+документированы; SMELL-блок (реестры/тесты/доки) выполнен. NOT_COVERED — осознанные.

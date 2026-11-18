@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeServer (v0.4.5; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
+// RoburMcpBridge — BridgeServer (v0.4.6; pipe-сервер: протокол v1, санитайзер, классификатор, async-задачи, реестр-цикл)
 using System.IO;
 using System;
 using System.Collections;
@@ -61,7 +61,8 @@ namespace RoburMcpBridge
                 _cts = new CancellationTokenSource();
                 _state = "starting";
                 CancellationToken token = _cts.Token;
-                _bootstrapThread = new Thread(() => BootstrapAndServe(token));
+                CancellationTokenSource bootstrappingCts = _cts;
+                _bootstrapThread = new Thread(() => BootstrapAndServe(token, bootstrappingCts));
                 _bootstrapThread.IsBackground = true;
                 _bootstrapThread.Name = "RoburMcpBootstrap";
 
@@ -103,19 +104,29 @@ namespace RoburMcpBridge
                 _state = "stopped";
             }
 
+            // ТЗ v0.4.6 CRITICAL 1: если поток НЕ завершился за 3000 мс (длинный
+            // синхронный Execute в UI) — НЕ dispose cts и НЕ сбрасывать _bootstrapThread:
+            // живой ServerLoopAsync обращается к token (CreateLinkedTokenSource,
+            // Task.Delay, token.Register) и упал бы с ObjectDisposedException, а
+            // повторный Start() запустил бы второй ServerLoopAsync на том же пайпе.
+            bool exited = true;
             if (thread != null && thread != Thread.CurrentThread && thread.IsAlive)
             {
-                try { thread.Join(3000); } catch { }
+                try { exited = thread.Join(3000); } catch { exited = !thread.IsAlive; }
             }
 
-            try { cts?.Dispose(); } catch { }
-
-            lock (Sync)
+            if (exited)
             {
-                if (_bootstrapThread == thread)
+                // ТЗ v0.4.6-fix SMELL 5: cts диспозится ЕДИНСТВЕННЫМ владельцем —
+                // finally BootstrapAndServe (поток гарантированно стартовал); Stop
+                // только unpublish + null
+                lock (Sync)
                 {
-                    RegistryManager.UnpublishEntry();
-                    _bootstrapThread = null;
+                    if (_bootstrapThread == thread)
+                    {
+                        RegistryManager.UnpublishEntry();
+                        _bootstrapThread = null;
+                    }
                 }
             }
 
@@ -123,7 +134,7 @@ namespace RoburMcpBridge
             PluginCache.DeleteNow();
         }
 
-        private static void BootstrapAndServe(CancellationToken token)
+        private static void BootstrapAndServe(CancellationToken token, CancellationTokenSource cts)
         {
             try
             {
@@ -162,9 +173,16 @@ namespace RoburMcpBridge
                     if (_bootstrapThread == Thread.CurrentThread)
                     {
                         RegistryManager.UnpublishEntry();
+                        // ТЗ v0.4.6-fix SMELL 5: переживший Stop() поток сам снимает себя
+                        // с учёта (иначе ссылка на мёртвый Thread висит до следующего Start)
+                        _bootstrapThread = null;
                     }
                 }
                 if (token.IsCancellationRequested) _state = "stopped";
+
+                // ТЗ v0.4.6-fix SMELL 5: cts диспозит ЕДИНСТВЕННЫЙ владелец — этот finally
+                // (поток гарантированно стартовал; Stop dispose не делает)
+                try { cts?.Dispose(); } catch { }
             }
         }
 
@@ -175,13 +193,19 @@ namespace RoburMcpBridge
             {
                 try
                 {
-                    // Ограничение на попытку: если UI-поток занят модальным диалогом,
-                    // bootstrap не должен зависнуть навсегда (R1: Post вместо EndInvoke).
-                    if (UiDispatcher.Post(delegate { }, BridgeConfig.UiReadyAttemptTimeoutMs, token)
-                        == UiDispatchStatus.COMPLETED)
+                    // ТЗ v0.4.6-fix CRITICAL 1: Post при остановке моста возвращает CANCELED
+                    // (не бросает) — без явной проверки CANCELED каждый круг досыпал
+                    // UiReadyRetryIntervalMs (500 мс) перед проверкой token
+                    UiDispatchStatus readyStatus = UiDispatcher.Post(
+                        delegate { }, BridgeConfig.UiReadyAttemptTimeoutMs, token);
+                    if (readyStatus == UiDispatchStatus.COMPLETED)
                     {
                         UiDispatcher.MarkUiReady();
                         return true;
+                    }
+                    if (readyStatus == UiDispatchStatus.CANCELED)
+                    {
+                        return false;
                     }
                 }
                 catch (OperationCanceledException)
@@ -190,7 +214,9 @@ namespace RoburMcpBridge
                 }
                 catch
                 {
-                    // Игнорируем временные ошибки готовности UI
+                    // Игнорируем временные ошибки готовности UI (v0.4.6-fix: восстановлено —
+                    // «MainForm handle is not created yet» при раннем bridge_start ронял
+                    // bootstrap, BridgeUnavailableException — транзиент)
                 }
 
                 Thread.Sleep(BridgeConfig.UiReadyRetryIntervalMs);
@@ -471,8 +497,10 @@ namespace RoburMcpBridge
                         await pipe.FlushAsync(token).ConfigureAwait(false);
 
                         // Б9 (вариант A): один запрос = одно соединение.
-                        // Дожидаемся, пока клиент вычитает ответ, и отпускаем pipe.
-                        try { pipe.WaitForPipeDrain(); } catch { }
+                        // ТЗ v0.4.6 W5: WaitForPipeDrain() удалён — синхронный FlushFileBuffers
+                        // без таймаута в async Task ставил весь пайп-сервер навечно, если
+                        // клиент не вычитал ответ (локальный DoS); после FlushAsync и
+                        // закрытия серверного handle клиент дочитывает из буфера канала.
                         return;
                     }
                 }
@@ -580,7 +608,14 @@ namespace RoburMcpBridge
                     { "message", job.ErrorMessage },
                     { "elapsedMs", elapsedMs }
                 };
-                jobExecState = state == AsyncJobState.Done ? "COMPLETED" : "FAILED";
+                // ТЗ v0.4.6 CRITICAL 2 + v0.4.6-fix CRITICAL 2: executionState из
+                // job.ExecutionState; State == Done считается COMPLETED всегда (legacy/
+                // дефолт ExecutionState == -1 — например, unit-фикстуры — не должен
+                // давать FAILED), sanitizer-сбой при реально выполненной команде
+                // (State == Error + ExecCompleted) тоже COMPLETED
+                jobExecState = (state == AsyncJobState.Done || job.ExecutionState == AsyncJobState.ExecCompleted)
+                    ? "COMPLETED"
+                    : "FAILED";
             }
             else
             {
@@ -668,9 +703,22 @@ namespace RoburMcpBridge
             }
 
             int protoVer;
+            // ТЗ v0.4.6 CRITICAL 3: строгий тип — Convert.ToInt32 принимал bool/string/
+            // дробные (Convert.ToInt32(true) == 1), ломая контракт; симметрично L-1 v0.4.5
+            // на стороне Python
+            object rawVer = req["protocolVersion"];
+            if (!(rawVer is int || rawVer is long))
+            {
+                return BuildErrorResponse(
+                    "BAD_REQUEST",
+                    "BadRequest",
+                    "protocolVersion must be an integer",
+                    reqIdObj,
+                    diagnostic);
+            }
             try
             {
-                protoVer = Convert.ToInt32(req["protocolVersion"], CultureInfo.InvariantCulture);
+                protoVer = Convert.ToInt32(rawVer, CultureInfo.InvariantCulture);
             }
             catch
             {
@@ -779,21 +827,19 @@ namespace RoburMcpBridge
                         return list;
                     }), BridgeConfig.CommandTimeoutMs, token);
                 }
-                catch (BridgeUnavailableException ex)
+                // ТЗ v0.4.0 M9 + ТЗ v0.4.6-fix SMELL 6: BridgeUnavailableException (UI
+                // занят/недоступен) и прочие сбои GetTasks ведут одинаково — честный
+                // UI_BUSY вместо «пустого каталога»; OperationCanceledException (остановка
+                // моста, из Invoke после v0.4.6-fix CRITICAL 1) не глотается; мёртвый
+                // catch (TimeoutException) удалён — Invoke бросает BridgeUnavailableException
+                catch (OperationCanceledException)
                 {
-                    // ТЗ v0.4.0 M9: занятый/недоступный UI — точный код UI_BUSY вместо
-                    // «пустого каталога», который выглядел как отсутствие команд.
-                    BridgeLog.Error("list_commands(runtime)", ex);
-                    uiBusy = true;
-                }
-                catch (TimeoutException ex)
-                {
-                    BridgeLog.Error("list_commands(runtime)", ex);
-                    uiBusy = true;
+                    throw;
                 }
                 catch (Exception ex)
                 {
                     BridgeLog.Error("list_commands(runtime)", ex);
+                    uiBusy = true;
                 }
 
                 if (uiBusy)
@@ -1042,9 +1088,21 @@ namespace RoburMcpBridge
                 if (req.ContainsKey("timeoutMs") && req["timeoutMs"] != null)
                 {
                     int requested;
+                    // ТЗ v0.4.6 CRITICAL 3: строгий тип — Convert.ToInt32 принимал
+                    // bool/string/дробные ("5000" == 5000)
+                    object rawTimeout = req["timeoutMs"];
+                    if (!(rawTimeout is int || rawTimeout is long))
+                    {
+                        return BuildErrorResponse(
+                            "INVALID_ARGS",
+                            "InvalidArguments",
+                            "timeoutMs must be an integer",
+                            reqIdObj,
+                            diagnostic);
+                    }
                     try
                     {
-                        requested = Convert.ToInt32(req["timeoutMs"], CultureInfo.InvariantCulture);
+                        requested = Convert.ToInt32(rawTimeout, CultureInfo.InvariantCulture);
                     }
                     catch (Exception)
                     {
@@ -1328,7 +1386,11 @@ namespace RoburMcpBridge
                             job.ErrorCode = "RESULT_SERIALIZATION_FAILED";
                             job.ErrorType = "ResultSerializationFailed";
                             job.ErrorMessage = "Command '" + uid + "' completed, but its result could not be sanitized";
-                            job.ExecutionState = AsyncJobState.ExecFailed;
+                            // ТЗ v0.4.6 CRITICAL 2: команда РЕАЛЬНО выполнилась (сбой только
+                            // санитайзера) — COMPLETED-семантика, как в sync execute; иначе
+                            // агент считает, что команда не выполнилась (создание проекта
+                            // уже произошло!)
+                            job.ExecutionState = AsyncJobState.ExecCompleted;
                             job.CompletedUtc = DateTime.UtcNow;                      // ← ДО State (§3.0)
                             Interlocked.Exchange(ref job.State, AsyncJobState.Error); // ← публикация
                             return;
@@ -1578,13 +1640,9 @@ namespace RoburMcpBridge
                 int byteCount = Encoding.UTF8.GetByteCount(s);
                 if (byteCount > BridgeConfig.MaxStringLength && s.Length > BridgeConfig.MaxStringLength)
                 {
-                    int charLimit = BridgeConfig.MaxStringLength;
-                    if (char.IsHighSurrogate(s[charLimit - 1]))
-                    {
-                        charLimit--;
-                    }
-                    state.Truncated = true;
-                    s = s.Substring(0, charLimit) + "[Truncated]";
+                    // ТЗ v0.4.6-fix W3: усечение строки — общий helper с проверкой
+                    // суррогатной пары на границе (симметрично ключам IDictionary)
+                    s = TruncateStringSafe(s, state);
                     byteCount = Encoding.UTF8.GetByteCount(s);
                 }
 
@@ -1696,7 +1754,13 @@ namespace RoburMcpBridge
                             state.Bytes > BridgeConfig.MaxSerializedBytes)
                         {
                             state.Truncated = true;
-                            list.Add("[Truncated]");
+                            // ТЗ v0.4.6 W8: не дублировать маркер — предыдущий элемент мог
+                            // вернуть "[Truncated]" при исчерпании бюджета внутри себя
+                            if (list.Count == 0 ||
+                                !string.Equals(list[list.Count - 1] as string, "[Truncated]", StringComparison.Ordinal))
+                            {
+                                list.Add("[Truncated]");
+                            }
                             break;
                         }
                         list.Add(SanitizeObjectRecursive(item, depth + 1, state));
@@ -1720,7 +1784,12 @@ namespace RoburMcpBridge
                             state.Bytes > BridgeConfig.MaxSerializedBytes)
                         {
                             state.Truncated = true;
-                            list.Add("[Truncated]");
+                            // ТЗ v0.4.6 W8: не дублировать маркер (см. Array-ветку)
+                            if (list.Count == 0 ||
+                                !string.Equals(list[list.Count - 1] as string, "[Truncated]", StringComparison.Ordinal))
+                            {
+                                list.Add("[Truncated]");
+                            }
                             break;
                         }
                         list.Add(SanitizeObjectRecursive(item, depth + 1, state));
@@ -1747,7 +1816,31 @@ namespace RoburMcpBridge
                             break;
                         }
                         count++;
-                        string keyStr = entry.Key != null ? entry.Key.ToString() : "null";
+                        // ТЗ v0.4.6 W8: ToString() на не-примитивном ключе запрещён
+                        // (PROTOCOL-инвариант: ToString() по CAD-объектам не вызывается;
+                        // исключение в ToString() обрушило бы весь envelope) — тип вместо
+                        // значения; ключ ограничивается MaxStringLength.
+                        // v0.4.6-fix W3: decimal/DateTime — IsPrimitive == false, но значение
+                        // легально; DateTime в "o"-формате
+                        string keyStr;
+                        object k = entry.Key;
+                        if (k == null)
+                        {
+                            keyStr = "null";
+                        }
+                        else if (k is string || k.GetType().IsPrimitive || k is decimal || k is Guid || k is Enum)
+                        {
+                            keyStr = Convert.ToString(k, CultureInfo.InvariantCulture) ?? "null";
+                        }
+                        else if (k is DateTime dt)
+                        {
+                            keyStr = dt.ToString("o", CultureInfo.InvariantCulture);
+                        }
+                        else
+                        {
+                            keyStr = "[" + k.GetType().FullName + "]";
+                        }
+                        keyStr = TruncateStringSafe(keyStr, state);
                         state.Bytes += Encoding.UTF8.GetByteCount(keyStr);
                         if (state.Bytes > BridgeConfig.MaxSerializedBytes)
                         {
@@ -1774,6 +1867,27 @@ namespace RoburMcpBridge
                 { "valueType", objType.FullName },
                 { "serializationStatus", "unsupported" }
             };
+        }
+
+        /// <summary>
+        /// ТЗ v0.4.6-fix W3: усечение строки до MaxStringLength с проверкой суррогатной
+        /// пары на границе (одинокий высокий суррогат не остаётся — строгий UTF-8 не
+        /// ломается). Общий для ветки string и ключей IDictionary; выставляет
+        /// state.Truncated при фактическом усечении.
+        /// </summary>
+        private static string TruncateStringSafe(string s, SanitizeState state)
+        {
+            if (s.Length <= BridgeConfig.MaxStringLength)
+            {
+                return s;
+            }
+            int charLimit = BridgeConfig.MaxStringLength;
+            if (char.IsHighSurrogate(s[charLimit - 1]))
+            {
+                charLimit--;
+            }
+            state.Truncated = true;
+            return s.Substring(0, charLimit) + "[Truncated]";
         }
     }
 }

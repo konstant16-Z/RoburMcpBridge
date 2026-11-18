@@ -1,4 +1,4 @@
-// RoburMcpBridge — Module.cs (v0.4.5; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
+// RoburMcpBridge — Module.cs (v0.4.6; ТЗ_039 + аудиты ТЗ v0.4.0/0.4.1/0.4.2)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -29,7 +29,7 @@ namespace RoburMcpBridge
         {
             BridgeTrace.Write("Module.Initialize begin");
             base.Initialize(factory);
-            BridgeLog.Info("module initialized; pid=" + Process.GetCurrentProcess().Id);
+            BridgeLog.Info("module initialized; pid=" + BridgeConfig.CurrentPid);
             BridgeTrace.Write("Module.Initialize before Start");
             // О5: сбой Start не должен ронять Initialize плагина
             try { BridgeServer.Start(); }
@@ -64,7 +64,7 @@ namespace RoburMcpBridge
             IApplicationHost host = ApplicationHost.Current;
             if (host == null)
             {
-                throw new InvalidOperationException("application host is not available");
+                throw new BridgeUnavailableException("application host is not available"); // ТЗ v0.4.6 W10
             }
 
             List<string> aliases = new List<string>();
@@ -145,7 +145,7 @@ namespace RoburMcpBridge
             IApplicationHost host = ApplicationHost.Current;
             if (host == null || host.Plugins == null)
             {
-                throw new InvalidOperationException("application host is not available");
+                throw new BridgeUnavailableException("application host is not available"); // ТЗ v0.4.6 W10
             }
 
             ProjectTypeInfo info = host.GetProjectInfo(DefaultProjectAlias);
@@ -221,7 +221,7 @@ namespace RoburMcpBridge
             IApplicationHost host = ApplicationHost.Current;
             if (host == null)
             {
-                throw new InvalidOperationException("application host is not available");
+                throw new BridgeUnavailableException("application host is not available"); // ТЗ v0.4.6 W10
             }
 
             ProjectTypeInfo info = host.GetProjectInfo(alias);
@@ -431,7 +431,7 @@ namespace RoburMcpBridge
             IApplicationHost host = ApplicationHost.Current;
             if (host == null)
             {
-                throw new InvalidOperationException("application host is not available");
+                throw new BridgeUnavailableException("application host is not available"); // ТЗ v0.4.6 W10
             }
 
             Project project = host.ActiveProject;
@@ -502,7 +502,12 @@ namespace RoburMcpBridge
                 : null;
 
             List<IProjectModel> all = new List<IProjectModel>();
-            all.Add(project.Model);
+            // ТЗ v0.4.6 W11: project.Model может быть null (проект без корневой модели) —
+            // null добавлял пустой словарь {childCount: 0, opened: false} и завышал total
+            if (project.Model != null)
+            {
+                all.Add(project.Model);
+            }
             all.AddRange(registry);
 
             List<Dictionary<string, object>> models = new List<Dictionary<string, object>>();
@@ -563,7 +568,7 @@ namespace RoburMcpBridge
             IApplicationHost host = ApplicationHost.Current;
             if (host == null || host.Plugins == null)
             {
-                throw new InvalidOperationException("application host is not available");
+                throw new BridgeUnavailableException("application host is not available"); // ТЗ v0.4.6 W10
             }
 
             string arg = ProjectArgs.At(args, 0);
@@ -1072,6 +1077,12 @@ namespace RoburMcpBridge
             IProjectModel folder;
             if (string.IsNullOrWhiteSpace(folderPathid))
             {
+                // ТЗ v0.4.6 W11: project.Model == null — null ушёл бы в PluginCoreOps
+                if (project.Model == null)
+                {
+                    return ProjectArgs.ProjectError(
+                        "MODEL_CREATE_FAILED", "project has no root model to create the node in");
+                }
                 folder = project.Model;
             }
             else
@@ -1306,6 +1317,12 @@ namespace RoburMcpBridge
             IProjectModel parent;
             if (string.IsNullOrWhiteSpace(parentPathid))
             {
+                // ТЗ v0.4.6 W11: project.Model == null — null ушёл бы в PluginCoreOps
+                if (project.Model == null)
+                {
+                    return ProjectArgs.ProjectError(
+                        "MODEL_CREATE_FAILED", "project has no root model to create the folder in");
+                }
                 parent = project.Model;
             }
             else
@@ -1358,6 +1375,20 @@ namespace RoburMcpBridge
             }
 
             bool existing = existingNode != null;
+            // ТЗ v0.4.6 W15: идемпотентное попадание (existing-папка) — UI_BUSY-проверка
+            // и транзакция BeginUpdate/EndUpdate не нужны: узел уже существует, хост не
+            // вызывается
+            if (existing)
+            {
+                URI existingDir = project.Model != null && project.Model.Uri != null
+                    ? project.Model.Uri.DirectoryUri
+                    : null;
+                Dictionary<string, object> existingModel = ProjectArgs.DescribeModel(
+                    existingNode, project, registryBefore, existingDir);
+                existingModel["status"] = "ok";
+                existingModel["existing"] = true;
+                return existingModel;
+            }
             List<string> childrenBefore = ProjectArgs.SnapshotChildUris(registryBefore, parentBaseDir);
 
             // ТЗ v0.4.1 M-11: как в create_model — UI_BUSY при выполняющемся действии.
@@ -1384,7 +1415,9 @@ namespace RoburMcpBridge
                 began = true;
 
                 inHostCreate = true;
-                IProjectModel folder = existingNode ?? PluginCoreOps.CreateFolder(parent, name);
+                // ТЗ v0.4.6-fix SMELL 7: existing-ветка ушла в ранний return —
+                // existingNode здесь всегда null
+                IProjectModel folder = PluginCoreOps.CreateFolder(parent, name);
                 inHostCreate = false;
                 if (folder == null)
                 {
@@ -1423,12 +1456,10 @@ namespace RoburMcpBridge
             {
                 // ТЗ v0.4.0 M7: orphan-cleanup по diff реестра — CreateFolder при исключении
                 // мог оставить новый узел; хостовое поведение не перепроверяется (декомпиляции
-                // на машине нет), защита bridge-side.
-                if (!existing)
-                {
-                    ProjectArgs.RemoveNewChildren(
-                        parent, ProjectArgs.GetRegistryModels(project), parentBaseDir, childrenBefore);
-                }
+                // на машине нет), защита bridge-side. (v0.4.6-fix SMELL 7: existing всегда
+                // false — идемпотентное попадание уходит в ранний return)
+                ProjectArgs.RemoveNewChildren(
+                    parent, ProjectArgs.GetRegistryModels(project), parentBaseDir, childrenBefore);
 
                 // ТЗ v0.4.5-fix M-64: mkfolder бросил MessageException — возвращаем
                 // MODEL_CREATE_FAILED здесь (до throw; Robur иначе обернул бы в Exception0

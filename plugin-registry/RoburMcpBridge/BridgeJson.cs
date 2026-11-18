@@ -1,4 +1,4 @@
-// RoburMcpBridge — BridgeJson (v0.4.5; JavaScriptSerializer-фабрика (без изменений с ТЗ_038))
+// RoburMcpBridge — BridgeJson (v0.4.6; JavaScriptSerializer-фабрика (без изменений с ТЗ_038))
 using System.Web.Script.Serialization;
 
 

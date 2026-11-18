@@ -3,8 +3,8 @@
 Запуск:  python -m robur_mcp.server [--pipe ИМЯ]        (или:  mcp run robur_mcp/server.py)
 Зависимости: mcp>=2,<3, pywin32 и psutil (Windows). Версию Python взять со страницы Installation документации SDK.
 
-НЕ ЗАПУСКАЛСЯ. UNVERIFIED: ToolError и MCPServer(..., instructions=...) взяты из примеров документации v2.
 На stdout писать нельзя (там идёт протокол): логи только в stderr. Подмену sys.stdout не применять.
+(Пометка «НЕ ЗАПУСКАЛСЯ. UNVERIFIED» из v0.3.5 снята — сервер в проде с v0.3.7, live-прогоны в отчётах 11–37.)
 
 Ошибки: всё, на что агент может отреагировать, — ToolError (его текст видит модель). MCPError не используется:
 по документации SDK он становится протокольной ошибкой, которую модель не видит.
@@ -322,7 +322,10 @@ def build_server(bridge: BridgeClient) -> MCPServer:
             read_timeout=QUICK_READ_TIMEOUT,
             uid="bridge_project_get_active",
             args=[],
-            timeout_ms=PROJECT_TIMEOUT_MS,
+            # ТЗ v0.4.6 CRITICAL 4: согласованность таймаутов — read_timeout 15 с при
+            # timeout_ms 240000 держал _executeBusy до 4 минут после BridgeOutcomeUnknown
+            # (повторный вызов → BRIDGE_BUSY, остальные sync-команды заблокированы)
+            timeout_ms=10000,
         )
 
     @mcp.tool()
@@ -381,7 +384,7 @@ def build_server(bridge: BridgeClient) -> MCPServer:
 
     @mcp.tool()
     def robur_close_project() -> dict[str, Any]:
-        """Closes ALL open Robur projects without any dialog (a second call reports PROJECT_NOT_OPENED). For each project with unsaved changes the changes are SAVED first (default — save, not discard; a save failure leaves that project open). Response: {closed: <count>, saved, failed, total, projects: [{alias, uri, saved, closed, hadChanges, error?}]}. After this call robur_get_active_project reports opened=false."""
+        """Closes ALL open Robur projects without any dialog (a second call reports PROJECT_NOT_OPENED). For each project with unsaved changes the changes are SAVED first (default — save, not discard; a save failure leaves that project open). Response: {closed: <count>, saved, failed, total, projects: [{alias, uri, hadChanges, saved, savedModels, closed, error?}]}. After this call robur_get_active_project reports opened=false."""
 
         log.info("robur_close_project")
         return _call(
@@ -482,10 +485,16 @@ mcp = build_server(_client)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Robur MCP server (STDIO)")
-    parser.add_argument("--pid", type=int, help="PID запущенного Robur (альтернатива --pipe)")
-    parser.add_argument("--pipe", help="Имя Pipe моста (по умолчанию: переменная ROBUR_MCP_PIPE, затем реестр экземпляров)")
+    # ТЗ v0.4.6 W12: --pid и --pipe взаимоисключающие (раньше --pipe тихо отбрасывался
+    # при --pid); --pid обязан быть положительным (0 давал False и молча игнорировался,
+    # -1 уходил в поиск трубы \\.\pipe\-1)
+    pipe_group = parser.add_mutually_exclusive_group()
+    pipe_group.add_argument("--pid", type=int, help="PID запущенного Robur (альтернатива --pipe)")
+    pipe_group.add_argument("--pipe", help="Имя Pipe моста (по умолчанию: переменная ROBUR_MCP_PIPE, затем реестр экземпляров)")
     options = parser.parse_args()
-    if options.pid:
+    if options.pid is not None:
+        if options.pid <= 0:
+            parser.error("--pid must be positive")
         _client.explicit_pipe = str(options.pid)
     elif options.pipe:
         _client.explicit_pipe = options.pipe
