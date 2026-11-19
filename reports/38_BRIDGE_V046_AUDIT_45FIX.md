@@ -53,7 +53,7 @@
 |---|---|---|---|
 | Сборка моста | `dotnet build RoburMcpBridge.csproj -c Debug` | 0/0 (DLL 0.4.6 в `Out\Bin`; баннеры 12 × v0.4.6 — check_banners OK) | `Automated` |
 | Сборка тестов | `dotnet build ProjectToolsTests.csproj -c Debug` | 0/0 | `Automated` |
-| C# unit | `ProjectToolsTests.exe` | **127/127 PASSED**, exit 0 — фактический вывод: `PASSED: 127/127, FAILED: 0`.
+| C# unit | `ProjectToolsTests.exe` | **131/131 PASSED**, exit 0 — фактический вывод: `PASSED: 131/131, FAILED: 0`.
   Состав (v0.4.6-fix, все раунды): +10 строгие типы (IsStrictInteger ×7 без allowlist-зависимости + e2e
   HandleRequest ×3: timeoutMs строкой/true → INVALID_ARGS «must be an integer», int → reaches range check),
   +3 SerializeJobStatus (Done+дефолт −1 → COMPLETED; Error+ExecCompleted → COMPLETED; ExecFailed → FAILED),
@@ -139,7 +139,7 @@ BridgeUnavailableException), W11 (project.Model null).
 
 ## 5. Вердикт
 
-v0.4.6 — PASSED по DoD: build 0/0, C# **127/127**, pytest 78, live A1/struct 55/55/e2e 19/19
+v0.4.6 — PASSED по DoD: build 0/0, C# **131/131**, pytest 78, live A1/struct 55/55/e2e 19/19
 на BridgeVersion 0.4.6 (финальная DLL раунда 3, pid 15952, полный live-цикл после всех правок
 включая SMELL 6). Все 4 CRITICAL и 8 WARNING аудита v0.4.5-fix закрыты или
 документированы; SMELL-блок (реестры/тесты/доки) выполнен. NOT_COVERED — осознанные.
