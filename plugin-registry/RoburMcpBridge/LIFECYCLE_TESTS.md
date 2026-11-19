@@ -1,6 +1,6 @@
 # LIFECYCLE_TESTS.md — реестр жизненного цикла (Robur, AsyncJob, Registry)
 
-**Дата:** 2026-11-12 (v0.3.8.1, отчёты 26–27)
+**Дата:** 2026-11-12 (v0.3.8.1, отчёты 26–27; актуализирован до v0.4.6-fix / 2026-11-19)
 **Правило статуса (унифицировано с TESTS.md/TRANSPORT_TESTS.md, v0.4.6-fix SMELL 13):** PASSED /
 NOT_COVERED / MANUAL / NOT_RUN / MOVED — по одному на ID; accepted-limitation формулируется как
 NOT_COVERED с пояснением в Evidence (LC6); Тип доказательства
@@ -18,7 +18,7 @@ PASSED означает, что заявленное поведение подт
 | LC3 | Kill → unpublish невозможен: registry-запись остаётся (ghost) | Отчёт 19, сценарий 2 | Live | PASSED |
 | LC4 | Kill → перезапуск без проекта → мост стартует (CleanupDeadEntries удаляет ghost) | Отчёт 21 §3 | Live | PASSED |
 | LC5 | Штатное закрытие (WM_CLOSE) → `ModulePluginHost.Dispose` → BridgeServer.Stop → unpublish + DeleteNow | Отчёт 21 §1 (bridge.log: Dispose-строки, instances пуст) | Live | PASSED |
-| LC6 | Окно stale-cache (~1.5 с DeleteLoop): воспроизведение требует внешней блокировки файла (антивирус/сторонний процесс); риск задокументирован в INSTALL.md; самоочистка DeleteLoop на следующем старте | Отчёт 26 §4.3, INSTALL.md | Documentation + Live (dev) | NOT_COVERED (accepted limitation: воспроизведение требует внешней блокировки файла — риск задокументирован в INSTALL.md) |
+| LC6 | Окно stale-cache (~1.5 с DeleteLoop): воспроизведение требует внешней блокировки файла (антивирус/сторонний процесс); риск задокументирован в INSTALL.md; самоочистка DeleteLoop на следующем старте | Отчёт 26 §4.3, INSTALL.md | Documentation + Live (dev) | NOT_COVERED (accepted limitation — пояснение в Evidence: воспроизведение требует внешней блокировки файла; риск задокументирован в INSTALL.md) |
 | LC7 | Fresh install на чистой VM (8 шагов §4.1 ТЗ_037) | Отчёт 25: VM Hyper-V «VMRobur» (Gen2, Win11 IoT, 3 ГБ RAM), Robur edu 16.0.62.x установлен с нуля (в англ. Windows каталог носит имя «Topomatic Robur (Demo version)» — та же edu-версия, локализация имени) | Live (§4.1: DLL в Bin, allowlist, суит PASSED, kill→restart, async create DONE 28.0 с, WM_CLOSE → instances 0 / cache 0 / Dispose в bridge.log; bootstrap моста 0.7–0.9 с) | PASSED |
 | LC8 | Кросс-вариантная валидация жизненного цикла на старой платформе: Robur rail 16.0.50.8 (VM «VMRobur»), r50-флейвор (bind 16.0.50.7): деплой в корень Rail + пересоздание кэша функций варианта (на одноразовой VM допускался полный wipe `assemblies\*.json`; на пользовательских машинах — только штатный clearcache, чужие кэши не трогать — INSTALL.md/отчёт 27 §8) → init → bootstrap→pipe ~1,05 с; A1 PASSED ×2; kill -9 → ghost 4736.json удалён CleanupDeadEntries на следующем старте; DeleteLoop WARN→retry→removed; WM_CLOSE → Dispose+ProcessExit, instances 0 (unpublish) | Отчёт 27 (evidence rail_vm_*.log) | Live | PASSED |
 | LC9 | Кросс-версионность сборки: тот же r50-DLL (bind 16.0.50.7) на новой платформе — dev Robur.exe 16.0.62.12 (Development\Out\Bin): redirect вверх 16.0.50.7→16.0.62.12, init, A1 PASSED, rail_probe PASSED, list_commands 3573/3573 truncated=False (все API 16.0.50.7 существуют и в 16.0.62.12) | Отчёт 27 | Live | PASSED |

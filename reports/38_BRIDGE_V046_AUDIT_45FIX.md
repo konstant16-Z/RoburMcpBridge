@@ -106,6 +106,18 @@ only:** W7/Invoke<T> (идёт через 2-арговый Post → ResolveSync 
 ProcessClientAsync), C1 (гонка Stop/Start), W9 (CleanupDeadEntries), W10 (5 ×
 BridgeUnavailableException), W11 (project.Model null).
 
+## 4.1 Раунд 3 (повторный аудит — SMELL 6 + реестры)
+
+- **SMELL 6**: уникализация коллидирующих ключей IDictionary — счётчик следующего
+  суффикса в `SanitizeState.SuffixNext` (O(1) вместо O(N²) при 5000 коллизий); основа
+  обрезается до `MaxStringLength − 4` перед суффиксом (ключ+суффикс не превышают лимит).
+- **Реестры**: M23/M31/M35/M49/M60 — скобки «(live-аспект NOT_COVERED)» перенесены из
+  Статуса в Evidence (Статус = PASSED); заголовок секции TESTS.md → «M1–M71»; M59 —
+  без формулы (состав по строкам реестра); LIFECYCLE/TRANSPORT шапки дат → 2026-11-19;
+  TRANSPORT — правило статусов синхронизировано с TESTS/LIFECYCLE.
+- Live (pid 30176, DLL с SMELL 6): A1 PASSED, struct **55/55**, e2e **19/19** — полный
+  цикл на финальной сборке.
+
 ## 5. Вердикт
 
 v0.4.6 — PASSED по DoD: build 0/0, C# **126/126**, pytest 78, live A1/struct 55/55/e2e 19/19

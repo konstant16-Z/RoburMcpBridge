@@ -1603,6 +1603,10 @@ namespace RoburMcpBridge
             // ТЗ v0.4.1 M-1: кумулятивный бюджет UTF-8 байтов строк — 5000 × 64 KiB
             // иначе дают ~320 MB и падение на сериализации.
             public long Bytes;
+
+            // ТЗ v0.4.6-fix SMELL 6 (раунд 3): следующий суффикс на базовый ключ —
+            // O(1) уникализация коллидирующих ключей IDictionary
+            public Dictionary<string, int> SuffixNext;
         }
 
         // Б4: проверка типа исключения по всей цепочке базовых типов
@@ -1863,15 +1867,37 @@ namespace RoburMcpBridge
                         keyStr = TruncateStringSafe(keyStr, state);
                         // ТЗ v0.4.6-fix SMELL 9: два не-примитивных ключа одного типа
                         // ("[Тип]") или два длинных ключа с общим префиксом (усечение до
-                        // MaxStringLength) перезаписывали друг друга — уникализация суффиксом
+                        // MaxStringLength) перезаписывали друг друга — уникализация суффиксом.
+                        // ТЗ v0.4.6-fix SMELL 6 (раунд 3): счётчик следующего суффикса — в
+                        // локальном словаре (O(1) вместо O(N²) при 5000 коллизий); основа
+                        // обрезается так, чтобы ключ+суффикс не превышали MaxStringLength
                         if (dict.ContainsKey(keyStr))
                         {
-                            int suffix = 1;
-                            while (dict.ContainsKey(keyStr + " #" + suffix))
+                            int suffix;
+                            if (state.SuffixNext != null && state.SuffixNext.ContainsKey(keyStr))
+                            {
+                                suffix = state.SuffixNext[keyStr];
+                            }
+                            else
+                            {
+                                suffix = 1;
+                            }
+                            string baseKey = keyStr;
+                            int maxBase = BridgeConfig.MaxStringLength - 4; // резерв под " #NNN"
+                            if (baseKey.Length > maxBase)
+                            {
+                                baseKey = baseKey.Substring(0, maxBase);
+                            }
+                            while (dict.ContainsKey(baseKey + " #" + suffix))
                             {
                                 suffix++;
                             }
-                            keyStr = keyStr + " #" + suffix;
+                            keyStr = baseKey + " #" + suffix;
+                            if (state.SuffixNext == null)
+                            {
+                                state.SuffixNext = new Dictionary<string, int>(StringComparer.Ordinal);
+                            }
+                            state.SuffixNext[keyStr] = suffix + 1;
                         }
                         state.Bytes += Encoding.UTF8.GetByteCount(keyStr);
                         if (state.Bytes > BridgeConfig.MaxSerializedBytes)
