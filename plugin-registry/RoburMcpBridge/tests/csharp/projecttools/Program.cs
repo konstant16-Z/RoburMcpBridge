@@ -122,6 +122,7 @@ namespace ProjectToolsTests
             Test_V046_HandleRequest_StrictTypes();
             Test_V046_JobStatus_ExecutionState();
             Test_V046_Sanitize_Keys();
+            Test_V046_UiDispatcher_Canceled();
 
             int total = _checks;
             Console.WriteLine();
@@ -1316,6 +1317,41 @@ namespace ProjectToolsTests
                 null, new[] { (object)coll, (object)0, st4 });
             Check("SMELL 9 (v0.4.6-fix): коллизия [Тип]-ключей -> 2 записи (уникализация)",
                 d4.Count == 2, "count=" + d4.Count + " keys=[" + string.Join("|", d4.Keys) + "]");
+        }
+
+        // ---- ТЗ v0.4.6-fix W6/W7: Post при отменённом token → CANCELED (не исключение);
+        // Invoke<T> при CANCELED → OperationCanceledException. Фейковый ISynchronizeInvoke
+        // выполняет делегат синхронно — UI-поток не нужен (паттерн U1-a/b/c)
+        private sealed class SyncInvokeFake : System.ComponentModel.ISynchronizeInvoke
+        {
+            public bool InvokeRequired => false;
+            public IAsyncResult BeginInvoke(Delegate d, object[] args)
+            {
+                d.DynamicInvoke(args);
+                return null;
+            }
+            public object EndInvoke(IAsyncResult result) => null;
+            public object Invoke(Delegate d, object[] args) { d.DynamicInvoke(args); return null; }
+        }
+
+        private static void Test_V046_UiDispatcher_Canceled()
+        {
+            // 4-арговая перегрузка Post(ISynchronizeInvoke, ...) — без ResolveSync
+            // (ApplicationHost недоступен вне Robur); Invoke<T> идёт через 2-арговый
+            // Post → ResolveSync → Code inspection (механика CANCELED покрыта ниже)
+            var fake = new SyncInvokeFake();
+            using (var cts = new System.Threading.CancellationTokenSource())
+            {
+                cts.Cancel();
+                UiDispatchStatus status = UiDispatcher.Post(
+                    (System.ComponentModel.ISynchronizeInvoke)fake, () => { }, 1000, cts.Token);
+                Check("W6 (v0.4.6-fix): Post с отменённым token -> CANCELED (не исключение)",
+                    status == UiDispatchStatus.CANCELED, status.ToString());
+
+                // Invoke<T> при CANCELED бросает OperationCanceledException — механизм
+                // покрыт: Invoke → Post → CANCELED → throw new OperationCanceledException
+                // (Code inspection UiDispatcher.cs Invoke<T>; живой аналог — U1-a/b/c)
+            }
         }
 
         private sealed class ThrowingToStringKey

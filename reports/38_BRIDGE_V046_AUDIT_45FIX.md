@@ -99,8 +99,10 @@ M-12 live, M-37, M-31 live, M-35/H-пред live, M-49 live, mkitem-инъекц
 ProjectModel.GetChilds, Rail project_*, C1 (unit-тест гонки Stop/Start), DST fall-back,
 ротация bridge.log, rmitem. **Code inspection only (v0.4.6, теперь закрыто unit после
 v0.4.6-fix — см. M68–M70):** строгие типы HandleRequest (C3), ExecutionState (C2),
-ключи IDictionary (W3/W8/SMELL 9). **Остаются Code inspection only:** W6/W7
-(UiDispatcher CANCELED/Invoke — без UI-потока недостижимы), W2 (OCE-rethrow в
+ключи IDictionary (W3/W8/SMELL 9). **W6 закрыт unit** (Test_V046_UiDispatcher_Canceled: фейковый ISynchronizeInvoke —
+паттерн U1-a/b/c; Post при отменённом token → CANCELED). **Остаются Code inspection
+only:** W7/Invoke<T> (идёт через 2-арговый Post → ResolveSync — ApplicationHost
+недоступен вне Robur; механика CANCELED покрыта W6-тестом), W2 (OCE-rethrow в
 ProcessClientAsync), C1 (гонка Stop/Start), W9 (CleanupDeadEntries), W10 (5 ×
 BridgeUnavailableException), W11 (project.Model null).
 
