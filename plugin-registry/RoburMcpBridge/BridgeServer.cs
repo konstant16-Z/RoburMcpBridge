@@ -557,6 +557,16 @@ namespace RoburMcpBridge
 
         // v0.3.9 (ТЗ_039 §3): точный type для структурированных кодов bridge-команд —
         // один маппинг для sync- и async-веток execute вместо дублированных тернарников.
+        /// <summary>
+        /// ТЗ v0.4.6-fix CRITICAL 1: строгая целочисленность (int/long) для
+        /// protocolVersion/timeoutMs — Convert.ToInt32 принимал bool/string/дробные.
+        /// Вынесен в internal static для unit-тестов без зависимости от allowlist.
+        /// </summary>
+        internal static bool IsStrictInteger(object raw)
+        {
+            return raw is int || raw is long;
+        }
+
         private static string ErrorTypeForCode(string code)
         {
             switch (code)
@@ -719,7 +729,7 @@ namespace RoburMcpBridge
             // дробные (Convert.ToInt32(true) == 1), ломая контракт; симметрично L-1 v0.4.5
             // на стороне Python
             object rawVer = req["protocolVersion"];
-            if (!(rawVer is int || rawVer is long))
+            if (!IsStrictInteger(rawVer))
             {
                 return BuildErrorResponse(
                     "BAD_REQUEST",
@@ -1105,7 +1115,7 @@ namespace RoburMcpBridge
                     // ТЗ v0.4.6 CRITICAL 3: строгий тип — Convert.ToInt32 принимал
                     // bool/string/дробные ("5000" == 5000)
                     object rawTimeout = req["timeoutMs"];
-                    if (!(rawTimeout is int || rawTimeout is long))
+                    if (!IsStrictInteger(rawTimeout))
                     {
                         return BuildErrorResponse(
                             "INVALID_ARGS",

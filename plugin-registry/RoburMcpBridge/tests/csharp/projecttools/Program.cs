@@ -1161,35 +1161,52 @@ namespace ProjectToolsTests
         // protocolVersion/timeoutMs (private static, вызов через reflection с JSON-строкой)
         private static void Test_V046_HandleRequest_StrictTypes()
         {
+            // ТЗ v0.4.6-fix CRITICAL 1 (раунд 2): парсинг изолирован — IsStrictInteger
+            // тестируется ПРЯМО (без зависимости от %LocalAppData%\...llowlist.txt,
+            // который раньше перехватывал кейс с NOT_ALLOWED до проверки типа)
+            Check("C3 (v0.4.6-fix): IsStrictInteger int -> true",
+                BridgeServer.IsStrictInteger(1));
+            Check("C3 (v0.4.6-fix): IsStrictInteger long -> true",
+                BridgeServer.IsStrictInteger(1L));
+            Check("C3 (v0.4.6-fix): IsStrictInteger bool -> false",
+                !BridgeServer.IsStrictInteger(true));
+            Check("C3 (v0.4.6-fix): IsStrictInteger string -> false",
+                !BridgeServer.IsStrictInteger("1"));
+            Check("C3 (v0.4.6-fix): IsStrictInteger double -> false",
+                !BridgeServer.IsStrictInteger(1.4));
+            Check("C3 (v0.4.6-fix): IsStrictInteger decimal -> false",
+                !BridgeServer.IsStrictInteger(1.4m));
+            Check("C3 (v0.4.6-fix): IsStrictInteger null -> false",
+                !BridgeServer.IsStrictInteger(null));
+
+            // E2E через HandleRequest: точные сообщения. ПРИМЕЧАНИЕ: uid "updategui"
+            // должен быть в allowlist.txt (есть на машине прогона); проверка типа
+            // изолирована выше — e2e лишь фиксирует сообщение диапазона
             var handle = typeof(BridgeServer).GetMethod(
                 "HandleRequest", BindingFlags.NonPublic | BindingFlags.Static);
             var token = new System.Threading.CancellationToken();
 
-            // C3: protocolVersion bool/строка → BAD_REQUEST
-            string b1 = (string)handle.Invoke(null, new object[] {
-                "{\"protocolVersion\": true, \"requestId\": \"r1\", \"action\": \"ping\"}", token });
-            Check("C3 (v0.4.6-fix): protocolVersion true -> BAD_REQUEST",
-                b1.Contains("\"BAD_REQUEST\""), "BAD_REQUEST");
-
-            string b2 = (string)handle.Invoke(null, new object[] {
-                "{\"protocolVersion\": \"1\", \"requestId\": \"r2\", \"action\": \"ping\"}", token });
-            Check("C3 (v0.4.6-fix): protocolVersion \"1\" -> BAD_REQUEST",
-                b2.Contains("\"BAD_REQUEST\""), "BAD_REQUEST");
-
-            // C3: timeoutMs строкой → INVALID_ARGS
             string i1 = (string)handle.Invoke(null, new object[] {
                 "{\"protocolVersion\": 1, \"requestId\": \"r3\", \"action\": \"execute\", "
                 + "\"uid\": \"updategui\", \"timeoutMs\": \"5000\"}", token });
-            Check("C3 (v0.4.6-fix): timeoutMs \"5000\" -> INVALID_ARGS",
-                i1.Contains("INVALID_ARGS"), "INVALID_ARGS");
+            Check("C3 (v0.4.6-fix): timeoutMs \"5000\" -> INVALID_ARGS / must be an integer",
+                i1.Contains("INVALID_ARGS") && i1.Contains("must be an integer"),
+                i1.Contains("INVALID_ARGS") ? "INVALID_ARGS" : i1.Substring(0, Math.Min(60, i1.Length)));
 
-            // контроль: корректный int timeoutMs проходит проверку ТИПА
-            // (500000 > Max → INVALID_ARGS по диапазону, но не «must be an integer»)
+            string iBool = (string)handle.Invoke(null, new object[] {
+                "{\"protocolVersion\": 1, \"requestId\": \"r3b\", \"action\": \"execute\", "
+                + "\"uid\": \"updategui\", \"timeoutMs\": true}", token });
+            Check("C3 (v0.4.6-fix): timeoutMs true -> INVALID_ARGS / must be an integer",
+                iBool.Contains("INVALID_ARGS") && iBool.Contains("must be an integer"),
+                iBool.Contains("INVALID_ARGS") ? "INVALID_ARGS" : iBool.Substring(0, Math.Min(60, iBool.Length)));
+
+            // контроль: корректный int проходит проверку ТИПА и доходит до проверки
+            // ДИАПАЗОНА (точное сообщение «must be between», не «must be an integer»)
             string ok = (string)handle.Invoke(null, new object[] {
                 "{\"protocolVersion\": 1, \"requestId\": \"r4\", \"action\": \"execute\", "
                 + "\"uid\": \"updategui\", \"timeoutMs\": 500000}", token });
-            Check("C3 (v0.4.6-fix): timeoutMs int проходит проверку типа",
-                !ok.Contains("must be an integer"), "type check passed");
+            Check("C3 (v0.4.6-fix): timeoutMs int проходит тип (проверяет диапазон)",
+                ok.Contains("timeoutMs must be between"), "range check reached");
         }
 
         // ---- ТЗ v0.4.6-fix (аудит v0.4.6 WARNING 5): SerializeJobStatus — дефолт
@@ -1254,20 +1271,41 @@ namespace ProjectToolsTests
                 d2.Keys.Any(k => k.Contains("ThrowingToStringKey")) && !t2trunc,
                 string.Join(",", d2.Keys));
 
-            // 3) суррогатная пара на границе ключа не режется; коллизия уникализируется
+            // 3) ТЗ v0.4.6-fix CRITICAL 2 (раунд 2): суррогатная пара на границе ключа —
+            // сломанный суррогат заканчивался бы на "\uD83D[Truncated]" (высокий суррогат
+            // перед маркером); проверяем строгим UTF8-декодированием. Плюс РЕАЛЬНАЯ
+            // коллизия: оба ключа усекаются к одной строке (общий первый символ после
+            // prefix) → уникализация
             string prefix = new string('k', BridgeConfig.MaxStringLength - 1);
             var sur = new Dictionary<object, object>();
-            sur[prefix + "\uD83D\uDE00tail"] = 1;
-            sur[prefix + "b"] = 2;
+            sur[prefix + "\uD83D\uDE00tail"] = 1;       // суррогат ровно на границе
+            sur[prefix + "X" + "tail-1"] = 2;            // → prefix + "X" + [Truncated]
+            sur[prefix + "X" + "tail-2"] = 3;            // → ТА ЖЕ строка → коллизия
             object st3 = Activator.CreateInstance(stateType);
             var d3 = (Dictionary<string, object>)sanitize.Invoke(
                 null, new[] { (object)sur, (object)0, st3 });
             bool t3trunc = (bool)stateType.GetField("Truncated").GetValue(st3);
+            var utf8Strict = new System.Text.UTF8Encoding(false, true);
             bool surrogateIntact = d3.Keys.All(k =>
-                !k.EndsWith("\uDE00[Truncated]", StringComparison.Ordinal));
-            Check("W3 (v0.4.6-fix): суррогатная пара на границе ключа не режется, коллизия уникализирована",
-                d3.Count == 2 && surrogateIntact && t3trunc,
-                "count=" + d3.Count);
+            {
+                if (k.EndsWith("\uD83D[Truncated]", StringComparison.Ordinal))
+                {
+                    return false;  // высокий суррогат перед маркером — пара разрезана
+                }
+                try
+                {
+                    utf8Strict.GetBytes(k);
+                    return true;
+                }
+                catch (System.Text.EncoderFallbackException)
+                {
+                    return false;
+                }
+            });
+            Check("W3 (v0.4.6-fix): суррогатная пара на границе ключа не режется (строгий UTF8)",
+                surrogateIntact, string.Join("|", d3.Keys).Substring(0, Math.Min(150, string.Join("|", d3.Keys).Length)));
+            Check("W3 (v0.4.6-fix): реальная коллизия усечённых ключей -> 3 записи (уникализация)",
+                d3.Count == 3 && t3trunc, "count=" + d3.Count);
 
             // 4) коллизия [Тип]-ключей — уникализация суффиксом (данные не теряются)
             var coll = new Dictionary<object, object>();
