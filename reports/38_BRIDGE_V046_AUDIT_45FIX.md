@@ -6,7 +6,9 @@
 **Машина:** Windows 11, Robur edu 16.0.62.12, .NET SDK 8.0.428
 **Коммиты:** `6c39769` (v0.4.6: аудит v0.4.5-fix — C1–C4/W5–W12/SMELL),
 `5141448` (v0.4.6-fix: аудит v0.4.6 — WARNING 2–5, SMELL 6–9 + unit-тесты; отчёт 38 в том же коммите),
-`a93f706` (v0.4.6-fix раунд 2: строгие типы изолированы в IsStrictInteger, кейс суррогата/коллизии переработан, реестры унифицированы)
+`a93f706` (v0.4.6-fix раунд 2: строгие типы изолированы в IsStrictInteger, кейс суррогата/коллизии
+переработан, реестры унифицированы), `aef555b` (v0.4.6-fix раунд 3: SMELL 6 — SuffixNext в локальный
+словарь ветки IDictionary, store под базой, surrogate-безопасная обрезка с резервом « #5000»)
 
 ---
 
@@ -45,23 +47,24 @@
 
 ---
 
-## 2. Verification (финальные прогоны v0.4.6-fix, 2026-11-19, pid 31704 — финальная DLL после всех правок раунда 2)
+## 2. Verification (финальные прогоны v0.4.6-fix раунд 3, 2026-11-19, pid 15952 — DLL после ВСЕХ правок, коммит aef555b)
 
 | Проверка | Команда / источник | Результат | Evidence |
 |---|---|---|---|
 | Сборка моста | `dotnet build RoburMcpBridge.csproj -c Debug` | 0/0 (DLL 0.4.6 в `Out\Bin`; баннеры 12 × v0.4.6 — check_banners OK) | `Automated` |
 | Сборка тестов | `dotnet build ProjectToolsTests.csproj -c Debug` | 0/0 | `Automated` |
-| C# unit | `ProjectToolsTests.exe` | **126/126 PASSED**, exit 0 — фактический вывод: `PASSED: 126/126, FAILED: 0`.
-  Состав (аудит-раунд 2): +7 `IsStrictInteger` (int/long true; bool/string/double/decimal/null false), +3 e2e
-  `HandleRequest` (timeoutMs строкой/true → INVALID_ARGS «must be an integer», int → reaches range check),
-  +3 `SerializeJobStatus` (Done+дефолт −1 → COMPLETED; Error+ExecCompleted → COMPLETED; ExecFailed → FAILED),
-  +6 ключи IDictionary (decimal/DateTime значениями; CAD-ключ через ThrowingToStringKey → [Тип];
-  суррогатная пара на границе — строгий UTF8; коллизия усечённых ключей → уникализация); V045 переработан
-  3→4. Счётчики согласованы (Test_V045 ×4, Test_V046 ×10+3+6, остальное без изменений) | `Automated test (C# unit)` (свежий лог) |
+| C# unit | `ProjectToolsTests.exe` | **127/127 PASSED**, exit 0 — фактический вывод: `PASSED: 127/127, FAILED: 0`.
+  Состав (v0.4.6-fix, все раунды): +10 строгие типы (IsStrictInteger ×7 без allowlist-зависимости + e2e
+  HandleRequest ×3: timeoutMs строкой/true → INVALID_ARGS «must be an integer», int → reaches range check),
+  +3 SerializeJobStatus (Done+дефолт −1 → COMPLETED; Error+ExecCompleted → COMPLETED; ExecFailed → FAILED),
+  +6 ключи IDictionary (decimal/DateTime значениями; CAD-ключ через ThrowingToStringKey → [Тип]; суррогатная
+  пара на границе — строгий UTF8; коллизия усечённых ключей → уникализация), +1 UiDispatcher-CANCELED
+  (Test_V046_UiDispatcher_Canceled, фейковый ISynchronizeInvoke — паттерн U1-a/b/c). Состав Test_V045 ×4 —
+  без изменений с v0.4.5-fix | `Automated test (C# unit)` (свежий лог) |
 | pytest | `python -m pytest test_transport_w12.py test_bridge_client.py test_server.py -q` | **78 passed** — фактический вывод `78 passed in 1.84s` (последний прогон) | `Automated test (pytest)` (свежий лог) |
-| Live A1 | `tests/pipe_integration_client.py` | PASSED — фактический вывод: `A1 pipe-проверки PASSED` (pid 31704, BridgeVersion 0.4.6) | `Live (probe)` |
-| Live struct | `tests/python/project_struct_probe.py` | **55/55 PASSED** — фактический вывод: `PASSED: 55, FAILED: 0`; `M-64: дубль в корне -> MODEL_CREATE_FAILED :: MODEL_CREATE_FAILED/COMPLETED`; `close: уборка — closed=1, savedModels` — прогон на ФИНАЛЬНОЙ DLL (pid 31704, после коммита v0.4.6-fix) | `Live (probe)` |
-| Live e2e | `tests/python/mcp_e2e_probe.py` | **19/19 PASSED** — фактический вывод: `PASSED: 19, FAILED: 0` (pid 31704, финальная DLL) | `Live (probe)` |
+| Live A1 | `tests/pipe_integration_client.py` | PASSED — фактический вывод: `A1 pipe-проверки PASSED` (pid 15952, BridgeVersion 0.4.6) | `Live (probe)` |
+| Live struct | `tests/python/project_struct_probe.py` | **55/55 PASSED** — фактический вывод: `PASSED: 55, FAILED: 0`; `M-64: дубль в корне -> MODEL_CREATE_FAILED :: MODEL_CREATE_FAILED/COMPLETED`; `close: уборка — closed=1, savedModels` — прогон на ФИНАЛЬНОЙ DLL (pid 15952, коммит aef555b, после ВСЕХ правок) | `Live (probe)` |
+| Live e2e | `tests/python/mcp_e2e_probe.py` | **19/19 PASSED** — фактический вывод: `PASSED: 19, FAILED: 0` (pid 15952, финальная DLL) | `Live (probe)` |
 
 Поймано live-приёмкой: первый деплой v0.4.6 ронял bootstrap («MainForm handle is not created yet») —
 `WaitForUiReady` потерял catch временных ошибок UI при рефакторинге CANCELED; восстановлено, деплой
@@ -115,11 +118,12 @@ BridgeUnavailableException), W11 (project.Model null).
   Статуса в Evidence (Статус = PASSED); заголовок секции TESTS.md → «M1–M71»; M59 —
   без формулы (состав по строкам реестра); LIFECYCLE/TRANSPORT шапки дат → 2026-11-19;
   TRANSPORT — правило статусов синхронизировано с TESTS/LIFECYCLE.
-- Live (pid 30176, DLL с SMELL 6): A1 PASSED, struct **55/55**, e2e **19/19** — полный
-  цикл на финальной сборке.
+- Live (pid 30176 → финальный прогон на pid 15952, DLL с SMELL 6): A1 PASSED,
+  struct **55/55**, e2e **19/19** — полный цикл на финальной сборке.
 
 ## 5. Вердикт
 
-v0.4.6 — PASSED по DoD: build 0/0, C# **126/126**, pytest 78, live A1/struct 55/55/e2e 19/19
-на BridgeVersion 0.4.6 (финальная DLL, pid 31704, полный live-цикл после всех правок). Все 4 CRITICAL и 8 WARNING аудита v0.4.5-fix закрыты или
+v0.4.6 — PASSED по DoD: build 0/0, C# **127/127**, pytest 78, live A1/struct 55/55/e2e 19/19
+на BridgeVersion 0.4.6 (финальная DLL раунда 3, pid 15952, полный live-цикл после всех правок
+включая SMELL 6). Все 4 CRITICAL и 8 WARNING аудита v0.4.5-fix закрыты или
 документированы; SMELL-блок (реестры/тесты/доки) выполнен. NOT_COVERED — осознанные.

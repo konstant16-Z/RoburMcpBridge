@@ -4,7 +4,6 @@
 аргумент-проверки CancelIo/CloseHandle/ms, ветки _write/_read)
 **Правило статуса (унифицировано с TESTS.md/LIFECYCLE_TESTS.md, v0.4.6-fix SMELL 13):** PASSED /
 NOT_COVERED / MANUAL / NOT_RUN / MOVED / REPLACED (пометка) — по одному на ID; live-аспекты — в Evidence.
-**Правило статуса:** PASSED / NOT_COVERED / MANUAL / NOT_RUN / MOVED — по одному на ID; тип доказательства указывается отдельно.
 **Смежные реестры:** [TESTS.md](TESTS.md) — M/N/A/U; [LIFECYCLE_TESTS.md](LIFECYCLE_TESTS.md) — LC/LJ/R.
 
 **Факт о реализации (v0.3.7, Code inspection — robur_mcp/bridge_client.py `_complete`):** транспорт —
