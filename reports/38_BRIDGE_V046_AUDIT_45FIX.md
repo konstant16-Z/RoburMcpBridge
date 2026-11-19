@@ -4,7 +4,8 @@
 **Дата:** 2026-11-19
 **ТЗ:** аудит релиза v0.4.5-fix (коммит `20862db`, отчёт 37) + v0.4.6-fix (аудит текста v0.4.6)
 **Машина:** Windows 11, Robur edu 16.0.62.12, .NET SDK 8.0.428
-**Коммиты:** `<hash>` (код v0.4.6), `<hash>` (отчёт 38)
+**Коммиты:** `6c39769` (v0.4.6: аудит v0.4.5-fix — C1–C4/W5–W12/SMELL),
+`<hash>` (v0.4.6-fix: аудит v0.4.6 — WARNING 2–5, SMELL 6–9 + unit-тесты), `<hash>` (отчёт 38)
 
 ---
 
@@ -49,11 +50,11 @@
 |---|---|---|---|
 | Сборка моста | `dotnet build RoburMcpBridge.csproj -c Debug` | 0/0 (DLL 0.4.6 в `Out\Bin`; баннеры 12 × v0.4.6 — check_banners OK) | `Automated` |
 | Сборка тестов | `dotnet build ProjectToolsTests.csproj -c Debug` | 0/0 | `Automated` |
-| C# unit | `ProjectToolsTests.exe` | **107/107 PASSED** (M-1 фикстуры обновлены под C2; M-64b ×2; S10 ×2) | `Automated test (C# unit)` |
-| pytest | `python -m pytest test_transport_w12.py test_bridge_client.py test_server.py -q` | **78 passed** (+5 веток _write/_read, +happy-path/timeout-тесты server, +аргумент-проверки W1) | `Automated test (pytest)` |
-| Live A1 | `tests/pipe_integration_client.py` | PASSED (BridgeVersion **0.4.6**) | `Live (probe)` |
-| Live struct | `tests/python/project_struct_probe.py` | **55/55 PASSED** (включая M-64: дубль в корне → MODEL_CREATE_FAILED; close-уборка closed=1 + savedModels) | `Live (probe)` |
-| Live e2e | `tests/python/mcp_e2e_probe.py` | **19/19 PASSED** | `Live (probe)` |
+| C# unit | `ProjectToolsTests.exe` | **119/119 PASSED**, exit 0 (v0.4.6-fix: +12 — строгие типы HandleRequest ×4, ExecutionState ×3, ключи IDictionary ×6; −3 старых V045) — фактический вывод: `PASSED: 119/119, FAILED: 0` | `Automated test (C# unit)` (свежий лог) |
+| pytest | `python -m pytest test_transport_w12.py test_bridge_client.py test_server.py -q` | **78 passed** — фактический вывод `78 passed in 1.84s` (последний прогон) | `Automated test (pytest)` (свежий лог) |
+| Live A1 | `tests/pipe_integration_client.py` | PASSED — фактический вывод: `A1 pipe-проверки PASSED` | `Live (probe)` |
+| Live struct | `tests/python/project_struct_probe.py` | **55/55 PASSED** — фактический вывод: `PASSED: 55, FAILED: 0`; `M-64: дубль в корне -> MODEL_CREATE_FAILED :: MODEL_CREATE_FAILED/COMPLETED`; `close: уборка — closed=1` | `Live (probe)` |
+| Live e2e | `tests/python/mcp_e2e_probe.py` | **19/19 PASSED** — фактический вывод: `PASSED: 19, FAILED: 0` | `Live (probe)` |
 
 Поймано live-приёмкой: первый деплой v0.4.6 ронял bootstrap («MainForm handle is not created yet») —
 `WaitForUiReady` потерял catch временных ошибок UI при рефакторинге CANCELED; восстановлено, деплой
@@ -64,13 +65,19 @@
 ## 3. Реестры/доки (SMELL 13/15)
 
 - **TESTS.md**: один статус на ID (M23/M31/M35/M38/M49/M60 — live-аспекты в evidence);
-  M-64..M-67 → M64..M67; M39 — L-12 (REPLACED BY M48) с корректной формулировкой регрессии
-  (устаревшее «40K кириллицы → маркер» убрано — противоречило коду); шапка v0.4.5-fix →
-  v0.4.6 / 2026-11-18.
+  M-64..M-67 → M64..M67; M39 — L-12 (REPLACED BY M48) с корректной формулировкой регрессии;
+  шапка: дата **2026-11-19**, унифицированный список статусов (REPLACED — допустимая пометка;
+  live-аспекты — в Evidence, не в Статусе).
 - **LIFECYCLE_TESTS.md**: LC6 ACCEPTED LIMITATION → NOT_COVERED (accepted limitation в
   evidence); LJ4 файл-референс Module.cs → BridgeConfig.cs/BridgeServer.cs; R7 +автотест
   test_default_is_alive_different_start_time_is_dead.
-- **TRANSPORT_TESTS.md**: шапка актуализирована (v0.4.4-fix → v0.4.6).
+- **TRANSPORT_TESTS.md**: шапка актуализирована; **T2** переформулирован без
+  WaitForPipeDrain (WriteAsync+FlushAsync + закрытие — v0.4.6 W5); шапки всех трёх
+  реестров несут единый список статусов (v0.4.6-fix SMELL 13). LC6 — NOT_COVERED
+  (accepted limitation в Evidence; формулировка ACCEPTED LIMITATION из ТЗ_038_1 §1.3
+  унифицирована в NOT_COVERED по списку ТЗ_037 §2.5.5). Удаление «BLOCKED (лицензия)»
+  из INSTALL.md — прямая инструкция пользователя (2026-11-14/15, editions wording
+  rule), не внешнее правило ТЗ — сохраняется.
 - **INSTALL.md**: таблица «Проверено на» — edu v0.3.8.1 → **v0.4.5/0.4.6**; удалена
   «BLOCKED (лицензия)» формулировка (editions wording rule).
 - **PROTOCOL.md**: TTL — CleanupExpiredJobs также в StartAsyncJob; BAD_REQUEST +пустой
@@ -83,7 +90,12 @@
 
 M-12 live, M-37, M-31 live, M-35/H-пред live, M-49 live, mkitem-инъекция,
 ProjectModel.GetChilds, Rail project_*, C1 (unit-тест гонки Stop/Start), DST fall-back,
-ротация bridge.log, rmitem.
+ротация bridge.log, rmitem. **Code inspection only (v0.4.6, теперь закрыто unit после
+v0.4.6-fix — см. M68–M70):** строгие типы HandleRequest (C3), ExecutionState (C2),
+ключи IDictionary (W3/W8/SMELL 9). **Остаются Code inspection only:** W6/W7
+(UiDispatcher CANCELED/Invoke — без UI-потока недостижимы), W2 (OCE-rethrow в
+ProcessClientAsync), C1 (гонка Stop/Start), W9 (CleanupDeadEntries), W10 (5 ×
+BridgeUnavailableException), W11 (project.Model null).
 
 ## 5. Вердикт
 

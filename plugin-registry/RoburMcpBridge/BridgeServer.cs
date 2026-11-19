@@ -219,7 +219,12 @@ namespace RoburMcpBridge
                     // bootstrap, BridgeUnavailableException — транзиент)
                 }
 
-                Thread.Sleep(BridgeConfig.UiReadyRetryIntervalMs);
+                // ТЗ v0.4.6-fix SMELL 7: WaitOne по token — отмена выходит немедленно,
+                // не досыпая полные 500 мс
+                if (token.WaitHandle.WaitOne(BridgeConfig.UiReadyRetryIntervalMs))
+                {
+                    return false;
+                }
             }
             return false;
         }
@@ -480,6 +485,13 @@ namespace RoburMcpBridge
                         try
                         {
                             responseJson = HandleRequest(reqJson, token);
+                        }
+                        // ТЗ v0.4.6-fix W2: остановку моста (list_commands пробрасывает OCE)
+                        // не превращаем в INTERNAL_ERROR с requestId: null — выходим по
+                        // отмене на pipe.WriteAsync
+                        catch (OperationCanceledException)
+                        {
+                            throw;
                         }
                         catch (Exception ex)
                         {
@@ -765,7 +777,8 @@ namespace RoburMcpBridge
                         "result", new Dictionary<string, object>
                         {
                             { "message", "pong" },
-                            { "pid", Process.GetCurrentProcess().Id },
+                            // ТЗ v0.4.6-fix SMELL 6: кешированный pid
+                            { "pid", BridgeConfig.CurrentPid },
                             { "bridgeVersion", BridgeConfig.BridgeVersion },
                             { "protocolVersion", BridgeConfig.ProtocolVersion },
                             { "pipeName", BridgeConfig.PipeName },
@@ -793,7 +806,8 @@ namespace RoburMcpBridge
                             { "version", BridgeConfig.BridgeVersion },
                             { "bridgeVersion", BridgeConfig.BridgeVersion },
                             { "protocolVersion", BridgeConfig.ProtocolVersion },
-                            { "pid", Process.GetCurrentProcess().Id }
+                            // ТЗ v0.4.6-fix SMELL 6: кешированный pid
+                            { "pid", BridgeConfig.CurrentPid },
                         }
                     },
                     { "executionState", null }
@@ -1637,14 +1651,10 @@ namespace RoburMcpBridge
             if (obj is string)
             {
                 string s = (string)obj;
+                // ТЗ v0.4.6-fix SMELL 9: усечение ДО подсчёта байтов (UTF-8 длина всегда
+                // >= s.Length; helper сам проверяет суррогатную пару на границе)
+                s = TruncateStringSafe(s, state);
                 int byteCount = Encoding.UTF8.GetByteCount(s);
-                if (byteCount > BridgeConfig.MaxStringLength && s.Length > BridgeConfig.MaxStringLength)
-                {
-                    // ТЗ v0.4.6-fix W3: усечение строки — общий helper с проверкой
-                    // суррогатной пары на границе (симметрично ключам IDictionary)
-                    s = TruncateStringSafe(s, state);
-                    byteCount = Encoding.UTF8.GetByteCount(s);
-                }
 
                 state.Bytes += byteCount;
                 if (state.Bytes > BridgeConfig.MaxSerializedBytes)
@@ -1841,6 +1851,18 @@ namespace RoburMcpBridge
                             keyStr = "[" + k.GetType().FullName + "]";
                         }
                         keyStr = TruncateStringSafe(keyStr, state);
+                        // ТЗ v0.4.6-fix SMELL 9: два не-примитивных ключа одного типа
+                        // ("[Тип]") или два длинных ключа с общим префиксом (усечение до
+                        // MaxStringLength) перезаписывали друг друга — уникализация суффиксом
+                        if (dict.ContainsKey(keyStr))
+                        {
+                            int suffix = 1;
+                            while (dict.ContainsKey(keyStr + " #" + suffix))
+                            {
+                                suffix++;
+                            }
+                            keyStr = keyStr + " #" + suffix;
+                        }
                         state.Bytes += Encoding.UTF8.GetByteCount(keyStr);
                         if (state.Bytes > BridgeConfig.MaxSerializedBytes)
                         {

@@ -118,6 +118,11 @@ namespace ProjectToolsTests
             Test_V045_Sanitize_DictionaryBytesBudget();
             Test_V045_ResolveTemplate_RelativeWithoutExtension();
 
+            // ТЗ v0.4.6-fix (аудит v0.4.6 WARNING 5)
+            Test_V046_HandleRequest_StrictTypes();
+            Test_V046_JobStatus_ExecutionState();
+            Test_V046_Sanitize_Keys();
+
             int total = _checks;
             Console.WriteLine();
             Console.WriteLine("PASSED: " + (total - _failures) + "/" + total + ", FAILED: " + _failures);
@@ -1150,6 +1155,144 @@ namespace ProjectToolsTests
                 try { File.Delete(Path.Combine(oldCwd, "sub", "Missing.zip")); } catch { }
                 try { Directory.Delete(Path.Combine(oldCwd, "sub")); } catch { }
             }
+        }
+
+        // ---- ТЗ v0.4.6-fix (аудит v0.4.6 WARNING 5): HandleRequest — строгие типы
+        // protocolVersion/timeoutMs (private static, вызов через reflection с JSON-строкой)
+        private static void Test_V046_HandleRequest_StrictTypes()
+        {
+            var handle = typeof(BridgeServer).GetMethod(
+                "HandleRequest", BindingFlags.NonPublic | BindingFlags.Static);
+            var token = new System.Threading.CancellationToken();
+
+            // C3: protocolVersion bool/строка → BAD_REQUEST
+            string b1 = (string)handle.Invoke(null, new object[] {
+                "{\"protocolVersion\": true, \"requestId\": \"r1\", \"action\": \"ping\"}", token });
+            Check("C3 (v0.4.6-fix): protocolVersion true -> BAD_REQUEST",
+                b1.Contains("\"BAD_REQUEST\""), "BAD_REQUEST");
+
+            string b2 = (string)handle.Invoke(null, new object[] {
+                "{\"protocolVersion\": \"1\", \"requestId\": \"r2\", \"action\": \"ping\"}", token });
+            Check("C3 (v0.4.6-fix): protocolVersion \"1\" -> BAD_REQUEST",
+                b2.Contains("\"BAD_REQUEST\""), "BAD_REQUEST");
+
+            // C3: timeoutMs строкой → INVALID_ARGS
+            string i1 = (string)handle.Invoke(null, new object[] {
+                "{\"protocolVersion\": 1, \"requestId\": \"r3\", \"action\": \"execute\", "
+                + "\"uid\": \"updategui\", \"timeoutMs\": \"5000\"}", token });
+            Check("C3 (v0.4.6-fix): timeoutMs \"5000\" -> INVALID_ARGS",
+                i1.Contains("INVALID_ARGS"), "INVALID_ARGS");
+
+            // контроль: корректный int timeoutMs проходит проверку ТИПА
+            // (500000 > Max → INVALID_ARGS по диапазону, но не «must be an integer»)
+            string ok = (string)handle.Invoke(null, new object[] {
+                "{\"protocolVersion\": 1, \"requestId\": \"r4\", \"action\": \"execute\", "
+                + "\"uid\": \"updategui\", \"timeoutMs\": 500000}", token });
+            Check("C3 (v0.4.6-fix): timeoutMs int проходит проверку типа",
+                !ok.Contains("must be an integer"), "type check passed");
+        }
+
+        // ---- ТЗ v0.4.6-fix (аудит v0.4.6 WARNING 5): SerializeJobStatus — дефолт
+        // ExecutionState (-1) при State=Done → COMPLETED; State=Error + ExecCompleted
+        // (санитайзер-сбой после выполнения) → COMPLETED; ExecFailed → FAILED
+        private static void Test_V046_JobStatus_ExecutionState()
+        {
+            var serialize = typeof(BridgeServer).GetMethod(
+                "SerializeJobStatus", BindingFlags.NonPublic | BindingFlags.Static);
+
+            var legacy = new AsyncJobState();
+            legacy.State = AsyncJobState.Done;
+            string s1 = serialize.Invoke(null, new object[] { legacy, "r", DateTime.UtcNow, false }) as string;
+            Check("C2-fix (v0.4.6): State=Done, ExecutionState=-1 (дефолт) -> COMPLETED",
+                s1 != null && s1.Contains("COMPLETED"));
+
+            var san = new AsyncJobState();
+            san.State = AsyncJobState.Error;
+            san.ExecutionState = AsyncJobState.ExecCompleted;
+            string s2 = serialize.Invoke(null, new object[] { san, "r", DateTime.UtcNow, false }) as string;
+            Check("C2-fix (v0.4.6): State=Error + ExecCompleted (санитайзер-сбой) -> COMPLETED",
+                s2 != null && s2.Contains("COMPLETED"));
+
+            var fail = new AsyncJobState();
+            fail.State = AsyncJobState.Error;
+            fail.ExecutionState = AsyncJobState.ExecFailed;
+            fail.ErrorMessage = "x";
+            string s3 = serialize.Invoke(null, new object[] { fail, "r", DateTime.UtcNow, false }) as string;
+            Check("C2-fix (v0.4.6): State=Error + ExecFailed -> FAILED",
+                s3 != null && s3.Contains("FAILED"));
+        }
+
+        // ---- ТЗ v0.4.6-fix (аудит v0.4.6 WARNING 5): ключи IDictionary — decimal/DateTime
+        // значениями, CAD-ключ без ToString(), суррогатная пара на границе ключа,
+        // уникализация коллизий
+        private static void Test_V046_Sanitize_Keys()
+        {
+            var sanitize = typeof(BridgeServer).GetMethod(
+                "SanitizeObjectRecursive", BindingFlags.NonPublic | BindingFlags.Static);
+            var stateType = typeof(BridgeServer).GetNestedType("SanitizeState", BindingFlags.NonPublic);
+
+            // 1) decimal/DateTime ключи — ЗНАЧЕНИЯМИ (не [Тип])
+            var dec = new Dictionary<object, object>();
+            dec[1.5m] = "d";
+            dec[new DateTime(2026, 1, 2, 3, 4, 5)] = "dt";
+            object st1 = Activator.CreateInstance(stateType);
+            var d1 = (Dictionary<string, object>)sanitize.Invoke(
+                null, new[] { (object)dec, (object)0, st1 });
+            Check("W3 (v0.4.6-fix): decimal ключ — значением",
+                d1.ContainsKey("1.5"), string.Join(",", d1.Keys));
+            Check("W3 (v0.4.6-fix): DateTime ключ — в \"o\"-формате",
+                d1.ContainsKey("2026-01-02T03:04:05.0000000"), string.Join(",", d1.Keys));
+
+            // 2) CAD-ключ: ToString() запрещён → [Тип]; исключение из ToString() не роняет
+            var evil = new Dictionary<object, object>();
+            evil[new ThrowingToStringKey()] = 1;
+            object st2 = Activator.CreateInstance(stateType);
+            var d2 = (Dictionary<string, object>)sanitize.Invoke(
+                null, new[] { (object)evil, (object)0, st2 });
+            bool t2trunc = (bool)stateType.GetField("Truncated").GetValue(st2);
+            Check("W8 (v0.4.6-fix): CAD-ключ -> [Тип] без вызова ToString()",
+                d2.Keys.Any(k => k.Contains("ThrowingToStringKey")) && !t2trunc,
+                string.Join(",", d2.Keys));
+
+            // 3) суррогатная пара на границе ключа не режется; коллизия уникализируется
+            string prefix = new string('k', BridgeConfig.MaxStringLength - 1);
+            var sur = new Dictionary<object, object>();
+            sur[prefix + "\uD83D\uDE00tail"] = 1;
+            sur[prefix + "b"] = 2;
+            object st3 = Activator.CreateInstance(stateType);
+            var d3 = (Dictionary<string, object>)sanitize.Invoke(
+                null, new[] { (object)sur, (object)0, st3 });
+            bool t3trunc = (bool)stateType.GetField("Truncated").GetValue(st3);
+            bool surrogateIntact = d3.Keys.All(k =>
+                !k.EndsWith("\uDE00[Truncated]", StringComparison.Ordinal));
+            Check("W3 (v0.4.6-fix): суррогатная пара на границе ключа не режется, коллизия уникализирована",
+                d3.Count == 2 && surrogateIntact && t3trunc,
+                "count=" + d3.Count);
+
+            // 4) коллизия [Тип]-ключей — уникализация суффиксом (данные не теряются)
+            var coll = new Dictionary<object, object>();
+            coll[new OnlyTypeKey("a")] = 1;
+            coll[new OnlyTypeKey("b")] = 2;
+            object st4 = Activator.CreateInstance(stateType);
+            var d4 = (Dictionary<string, object>)sanitize.Invoke(
+                null, new[] { (object)coll, (object)0, st4 });
+            Check("SMELL 9 (v0.4.6-fix): коллизия [Тип]-ключей -> 2 записи (уникализация)",
+                d4.Count == 2, "count=" + d4.Count + " keys=[" + string.Join("|", d4.Keys) + "]");
+        }
+
+        private sealed class ThrowingToStringKey
+        {
+            public override string ToString()
+            {
+                throw new InvalidOperationException("ToString on CAD object must not be called");
+            }
+        }
+
+        private sealed class OnlyTypeKey
+        {
+            private readonly string _tag;
+            public OnlyTypeKey(string tag) { _tag = tag; }
+            public override string ToString() { return "same-for-all-" + _tag; }
         }
     }
 }

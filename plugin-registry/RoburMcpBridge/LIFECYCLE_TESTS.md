@@ -1,7 +1,9 @@
 # LIFECYCLE_TESTS.md — реестр жизненного цикла (Robur, AsyncJob, Registry)
 
 **Дата:** 2026-11-12 (v0.3.8.1, отчёты 26–27)
-**Правило статуса:** PASSED / NOT_COVERED / MANUAL / NOT_RUN / MOVED — по одному на ID. Тип доказательства
+**Правило статуса (унифицировано с TESTS.md/TRANSPORT_TESTS.md, v0.4.6-fix SMELL 13):** PASSED /
+NOT_COVERED / MANUAL / NOT_RUN / MOVED — по одному на ID; accepted-limitation формулируется как
+NOT_COVERED с пояснением в Evidence (LC6); Тип доказательства
 (Live / Automated test / Code inspection / Documentation) указывается отдельно и не заменяет статус:
 PASSED означает, что заявленное поведение подтверждено именно указанным типом доказательства; PASSED
 по коду — не live-тест. Если отчёт подтверждает только часть требования, статус не повышается.

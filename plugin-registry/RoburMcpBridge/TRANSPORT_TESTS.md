@@ -33,7 +33,7 @@ CancelIo/abort); W4 закрыт live-пробой pipe_transport_probe.py (repo
 | ID | Требование | Тест / источник | Файл / расположение | Тип доказательства | Статус |
 |---|---|---|---|---|---|
 | T1 | Message framing без `\n`: граница — IsMessageComplete (C#) / PIPE_READMODE_MESSAGE (Python); кадр доставляется одним сообщением | pipe_transport_probe.py: «в запросе нет '\n'», single-message приём, pong | tests/python/pipe_transport_probe.py | Live | MANUAL |
-| T2 | Request-per-connection: WaitForPipeDrain + закрытие после ответа; следующий запрос — новое соединение | A1 pipe-суит (pipe_integration_client.py, reconnect per call) | tests/pipe_integration_client.py | Live | PASSED |
+| T2 | Request-per-connection: WriteAsync+FlushAsync и закрытие после ответа (v0.4.6 W5: блокирующий WaitForPipeDrain удалён — локальный DoS); следующий запрос — новое соединение | A1 pipe-суит (pipe_integration_client.py, reconnect per call) | tests/pipe_integration_client.py | Live | PASSED |
 | T3 | FRAME_TOO_LARGE (кадр > 1 MiB) → код ошибки и закрытие соединения | A1 pipe-суит: «кадр > MaxMessageBytes → FRAME_TOO_LARGE» | tests/pipe_integration_client.py | Live | PASSED |
 | T4 | args-строка вместо массива → INVALID_ARGS (raw-кадр) | A1 pipe-суит: «execute с args-строкой → INVALID_ARGS» | tests/pipe_integration_client.py | Live | PASSED |
 | T5 | RequestId correlation 1:1: чужой requestId → протокольная ошибка | test_request_id_mismatch_is_protocol_error | test_bridge_client.py | Automated test | PASSED |

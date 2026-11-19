@@ -1374,11 +1374,10 @@ namespace RoburMcpBridge
                 }
             }
 
-            bool existing = existingNode != null;
-            // ТЗ v0.4.6 W15: идемпотентное попадание (existing-папка) — UI_BUSY-проверка
-            // и транзакция BeginUpdate/EndUpdate не нужны: узел уже существует, хост не
-            // вызывается
-            if (existing)
+            // ТЗ v0.4.6 W15 + v0.4.6-fix SMELL 8: идемпотентное попадание (existing-папка)
+            // — UI_BUSY-проверка и транзакция BeginUpdate/EndUpdate не нужны: узел уже
+            // существует, хост не вызывается
+            if (existingNode != null)
             {
                 URI existingDir = project.Model != null && project.Model.Uri != null
                     ? project.Model.Uri.DirectoryUri
@@ -1449,7 +1448,7 @@ namespace RoburMcpBridge
                     : null;
                 Dictionary<string, object> model = ProjectArgs.DescribeModel(folder, project, registryAfter, projectDir);
                 model["status"] = "ok";
-                model["existing"] = existing;
+                model["existing"] = false;  // ТЗ v0.4.6-fix SMELL 8: existing-ветка — ранний return
                 return model;
             }
             catch (Exception ex)

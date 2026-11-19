@@ -1,6 +1,10 @@
 # TESTS.md — реестр функциональных требований (MCP-слой, протокол клиента, async, dispatcher)
 
-**Дата:** 2026-11-18 (v0.4.0, ТЗ v0.4.0; реестр выделен из общего TESTS.md v0.3.6 — §2.5 ТЗ_037; актуализирован до v0.4.5-fix / 2026-11-18 — отчёт 37)
+**Дата:** 2026-11-19 (v0.4.0, ТЗ v0.4.0; реестр выделен из общего TESTS.md v0.3.6 — §2.5 ТЗ_037;
+актуализирован до v0.4.6-fix / 2026-11-19 — отчёты 37–38)
+**Статусы (унифицировано, ТЗ_037 §2.5.5 + дополнение):** PASSED / NOT_COVERED / MANUAL / NOT_RUN / MOVED /
+REPLACED (пометка «REPLACED BY <ID>» в столбце требования); live-аспекты, не покрытые на edu, указываются
+в столбце Evidence, но не в Статусе.
 **Правило статуса:** каждый ID имеет ровно один статус: PASSED / NOT_COVERED / MANUAL / NOT_RUN / MOVED.
 Тип доказательства указывается отдельно (Live / Automated test / Unit / Code inspection / Documentation) и не заменяет статус.
 **Смежные реестры (ID не дублируются):** [TRANSPORT_TESTS.md](TRANSPORT_TESTS.md) — W/T; [LIFECYCLE_TESTS.md](LIFECYCLE_TESTS.md) — LC/LJ/R.
@@ -68,7 +72,7 @@
 | M56 | ТЗ v0.4.4 M-3: SanitizeItemName ('.', '..', 'a/b', 'ЦММ:1', 'CON.txt', 'road.' → err; 'Трасса..1', 'ЦММ-1' → OK) | C# unit Test_V044_SanitizeItemName (8 кейсов) | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
 | M57 | ТЗ v0.4.4 M-4: бюджет — byte[1024]×1000 (b64) → Truncated; IList 3000×200 — mid-loop break, Count<3000 | C# unit Test_M4_Sanitize_Budget + Test_V045_Sanitize_DictionaryBytesBudget (v0.4.5-fix: 100×10KiB КЛЮЧЕЙ IDictionary → Truncated, Count<100 — бюджет по keyStr) | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
 | M58 | ТЗ v0.4.4 L-2: ErrorTypeForCode(PROJECT_CLOSE_FAILED) == ProjectCloseFailed | C# unit Test_L3_ErrorTypeForCode_NewCodes (расширен) | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
-| M59 | ТЗ v0.4.4 L-3: динамический счётчик _checks вместо жёсткого total | C# unit Main: итог 107/107 (v0.4.5-fix: 102→107 — TryFindMessageException ×3 + классификатор вне mkitem, IDictionary key-bytes ×2, ResolveTemplate без .zip ×2; счётчики согласованы) | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
+| M59 | ТЗ v0.4.4 L-3: динамический счётчик _checks вместо жёсткого total | C# unit Main: итог **119/119** (v0.4.6-fix: 107→119 — строгие типы HandleRequest ×4, ExecutionState ×3, ключи IDictionary ×6, −старый V045 ×3) | tests/csharp/projecttools/Program.cs | Automated test | PASSED |
 | M60 | ТЗ v0.4.4 L-19: activate_item при !activated → ACTIVATE_FAILED (по контракту PROTOCOL M5; раньше ok с via:"opened") | Code inspection Module.cs ProjectActivateItemCore (ветка !activated → ProjectError ACTIVATE_FAILED) + PROTOCOL.md/INSTRUCTIONS обновлены. Live покрывает ТОЛЬКО activated-ветки (dwg via=editor-window, план via=plan-layer — struct-проба 2026-11-17); ветка !activated в live НЕ воспроизводилась (все активации подтвердились) — негативная ветка покрыта Code inspection, live-сценарий для неё не придуман (потребовал бы принудительного отказа обеих активаций) | Module.cs; robur_mcp/server.py; PROTOCOL.md | Code inspection (bridge) + Live (activated-ветки) | PASSED (ветка !activated — Code inspection; live NOT_COVERED) |
 | M61 | ТЗ v0.4.4 T-1: test_transport_w12 — стабы win32 в фикстуре (monkeypatch.setitem, без top-level pywin32), строгий порядок CancelIo → GetOverlappedResult(TRUE) → CloseHandle с проверкой wait/hEvent (W1/W2); +H-3 (сбой после IO_PENDING → PipeWritePartial) и M-6 (WAIT_FAILED явная ошибка; гонка CancelIo → байты валидны) | pytest test_transport_w12.py (5 тестов) | test_transport_w12.py | Automated test | PASSED |
 | M62 | ТЗ v0.4.4 T-2: FakeBridge wrap_in_envelope (конверт только sync execute); границы validate_args (NaN/Inf — напрямую: MCP-транспорт приводит их к null; >64 args — ToolError); пустые/пробельные job_id/path/name; возврат данных в project-tools. Заметка (ревью): test_fake_bridge_envelope_only_wraps_sync_execute тестирует FakeBridge-механику, НЕ server.py — конверт в проде строит BridgeServer (проверяется live/e2e) | pytest test_server.py (+4 теста) | test_server.py | Automated test | PASSED |
@@ -77,6 +81,10 @@
 | M65 | ТЗ v0.4.5 L-1: protocolVersion: true (bool) в ответе моста → BridgeProtocolError (True == 1 в Python) | pytest test_protocol_version_true_is_protocol_error | test_bridge_client.py | Automated test (pytest) | PASSED |
 | M66 | ТЗ v0.4.5 L-2: ErrorTypeForCode(INVALID_ARGS) == InvalidArguments; ErrorTypeForCode(BRIDGE_UNAVAILABLE) == BridgeUnavailable | C# unit Test_L3_ErrorTypeForCode_NewCodes (+2 кейса) | tests/csharp/projecttools/Program.cs | Automated test (C# unit) | PASSED |
 | M67 | ТЗ v0.4.5 L-3: Process.GetCurrentProcess() в using в PublishEntry (native-handle до GC) | Code inspection RegistryManager.cs (using + локальный pid; StartTime-fallback сохранён) | RegistryManager.cs | Code inspection (bridge) | PASSED |
+| M68 | ТЗ v0.4.6-fix C3: HandleRequest — строгие типы: protocolVersion bool/строка → BAD_REQUEST, timeoutMs строка → INVALID_ARGS, int проходит проверку типа | C# unit Test_V046_HandleRequest_StrictTypes (reflection, JSON-запросы) | tests/csharp/projecttools/Program.cs | Automated test (C# unit) | PASSED |
+| M69 | ТЗ v0.4.6-fix C2: SerializeJobStatus — State=Done при дефолтном ExecutionState=-1 → COMPLETED; State=Error + ExecCompleted (санитайзер-сбой) → COMPLETED; ExecFailed → FAILED | C# unit Test_V046_JobStatus_ExecutionState (3 кейса) | tests/csharp/projecttools/Program.cs | Automated test (C# unit) | PASSED |
+| M70 | ТЗ v0.4.6-fix W3/W8/SMELL 9: ключи IDictionary — decimal/DateTime значениями; CAD-ключ → [Тип] без ToString(); суррогатная пара на границе ключа не режется; коллизия [Тип]-ключей уникализируется (2 записи) | C# unit Test_V046_Sanitize_Keys (6 кейсов, ThrowingToStringKey/OnlyTypeKey) | tests/csharp/projecttools/Program.cs | Automated test (C# unit) | PASSED |
+| M71 | ТЗ v0.4.6-fix W6/W7/SMELL 7: UiDispatcher.Post → CANCELED; Invoke при CANCELED → OperationCanceledException (list_commands — честная остановка); WaitForUiReady — CANCELED → false, транзиентные ошибки UI глотаются, WaitOne по token | Code inspection UiDispatcher.cs/BridgeServer.cs (unit без UI-потока недостижим — Code inspection only) | UiDispatcher.cs; BridgeServer.cs | Code inspection (bridge) | PASSED |
 
 ## Протокол клиента (bridge_client.py) — N1–N15
 
