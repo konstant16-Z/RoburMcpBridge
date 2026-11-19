@@ -1,4 +1,4 @@
-# PROTOCOL.md — Pipe-протокол RoburMcpBridge V1 (v0.4.5)
+# PROTOCOL.md — Pipe-протокол RoburMcpBridge V1 (v0.4.6)
 
 Внутренний протокол между внешним Python MCP-сервером (`robur_mcp`) и C#-плагином
 `RoburMcpBridge` внутри запущенного Robur. Транспорт — Named Pipe в режиме
@@ -11,8 +11,8 @@
 (публикуется ПОСЛЕ создания пайпа; `processStartTimeUtc` защищает от переиспользования PID).
 Ограничение (v0.4.4 L-1, Won't fix): сравнение времени старта не учитывает DST fall-back —
 в час осеннего перевода часов (1 раз в год) живой экземпляр может быть ошибочно отвергнут
-как переиспользованный PID; обход — перезапуск Robur; P/Invoke `GetProcessTimes` — кандидат
-в v0.4.5 при необходимости.
+как переиспользованный PID; обход — перезапуск Robur; P/Invoke `GetProcessTimes` — **won't fix** (v0.4.6-fix:
+документировано в INSTALL.md; кандидат снят с повестки).
 
 > Все нижеописанные инструменты используют `Plugins.Execute(uid, args)`,
 > а не UI-команды. Ограничения редакции Robur (например, блокировка
@@ -148,7 +148,7 @@
 | `QUEUED` | `{state, startedUtc, elapsedMs}` | null |
 | `RUNNING` | `{state, startedUtc, elapsedMs}` | `TIMED_OUT_RUNNING` |
 | `DONE` | `{state, envelope: {value, valueType, serializationStatus}, elapsedMs}` | `COMPLETED` |
-| `ERROR` | `{state, code, type, message, elapsedMs}` | `FAILED` |
+| `ERROR` | `{state, code, type, message, elapsedMs}` | `FAILED` (при `RESULT_SERIALIZATION_FAILED` в async — `COMPLETED`: команда реально выполнилась, v0.4.6 C2) |
 
 * Ошибка классифицируется тем же кодом, что sync execute (MessageException →
   OperationCanceled → FileNotFound → ArgumentException-"not found" →
@@ -243,7 +243,8 @@
 | `PROJECT_NOT_FOUND` | **Только bridge-команды** `bridge_project_*` (v0.4.0 L5: scope по префиксу UID — для generic `[cmd]` `FileNotFoundException` → `PLUGIN_EXECUTION_FAILED`): через `FileNotFoundException` в sync-классификаторе либо через структурированную ошибку `{status:"error", code:"PROJECT_NOT_FOUND"}` в async |
 | `PROJECT_NOT_OPENED` | **project_* tools (v0.3.9)**: команда требует открытый модельный проект, а `ActiveProject` отсутствует/не `ModelProject` (Robur на стартовой странице). Сначала `bridge_project_open`/`bridge_project_create` |
 | `PROJECT_OPEN_FAILED` | **`bridge_project_open` (v0.4.0 M4)**: `openfile` вернул null |
-| `PROJECT_CREATE_FAILED` | **`bridge_project_create` (v0.4.0 M4)**: `CreateProject` вернул null; сбой `Directory.CreateDirectory` (v0.4.3-патч L-2, живой отказ ФС — NOT_COVERED M-49)|| `PROJECT_NOT_TRUSTED` | **open/create (v0.3.5/v0.4.0 M3)**: папка/файл вне доверенных хранилищ (`FileManager.HasDrive`); применён и к `bridge_project_open` |
+| `PROJECT_CREATE_FAILED` | **`bridge_project_create` (v0.4.0 M4)**: `CreateProject` вернул null; сбой `Directory.CreateDirectory` (v0.4.3-патч L-2, живой отказ ФС — NOT_COVERED M-49) |
+| `PROJECT_NOT_TRUSTED` | **open/create (v0.3.5/v0.4.0 M3)**: папка/файл вне доверенных хранилищ (`FileManager.HasDrive`); применён и к `bridge_project_open` |
 | `ITEM_NOT_FOUND` | **project_* tools (v0.3.9)**: `activate_item`/`create_model`/`create_folder` — аргумент не разрешился ни в pathid, ни в имя узла |
 | `ITEM_AMBIGUOUS` | **project_* tools (v0.3.9/v0.4.0 H1)**: аргумент-имя совпал у нескольких узлов дерева — использовать pathid из `bridge_project_list_models` (ветка достижима: поиск возвращает null при >1 совпадений) |
 | `ACTIVATE_FAILED` | **`bridge_project_activate_item` (v0.4.0 M5)**: `activate` вернул false, а fallback `open` не подтвердил активацию; с v0.4.4 (L-19) — ВСЕГДА ошибка при неподтверждённой активации (раньше возвращался ok с `activated:false, via:"opened"`; модель могла быть открыта — проверять через `list_models`) |

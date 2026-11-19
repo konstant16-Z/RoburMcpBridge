@@ -1208,6 +1208,21 @@ namespace ProjectToolsTests
                 + "\"uid\": \"updategui\", \"timeoutMs\": 500000}", token });
             Check("C3 (v0.4.6-fix): timeoutMs int проходит тип (проверяет диапазон)",
                 ok.Contains("timeoutMs must be between"), "range check reached");
+
+            // ТЗ v0.4.6-fix (аудит раунд 3): ValidateTimeoutMs — ПРЯМЫЕ проверки helper'а
+            // (без allowlist-зависимости; CI-чисто)
+            string hErr1 = BridgeServer.ValidateTimeoutMs("5000", out int hReq1);
+            Check("C3 (v0.4.6-fix): ValidateTimeoutMs \"5000\" -> 'must be an integer'",
+                hErr1 != null && hErr1.Contains("must be an integer"), hErr1 ?? "null");
+            string hErr2 = BridgeServer.ValidateTimeoutMs(true, out int hReq2);
+            Check("C3 (v0.4.6-fix): ValidateTimeoutMs true -> 'must be an integer'",
+                hErr2 != null && hErr2.Contains("must be an integer"), hErr2 ?? "null");
+            string hErr3 = BridgeServer.ValidateTimeoutMs(500000, out int hReq3);
+            Check("C3 (v0.4.6-fix): ValidateTimeoutMs 500000 -> 'must be between'",
+                hErr3 != null && hErr3.Contains("must be between"), hErr3 ?? "null");
+            string hOk = BridgeServer.ValidateTimeoutMs(5000, out int hReq4);
+            Check("C3 (v0.4.6-fix): ValidateTimeoutMs 5000 -> null, requested=5000",
+                hOk == null && hReq4 == 5000, "null/5000");
         }
 
         // ---- ТЗ v0.4.6-fix (аудит v0.4.6 WARNING 5): SerializeJobStatus — дефолт

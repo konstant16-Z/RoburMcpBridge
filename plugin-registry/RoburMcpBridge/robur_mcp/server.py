@@ -483,21 +483,25 @@ _client = PipeBridgeClient.from_env()
 mcp = build_server(_client)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Robur MCP server (STDIO)")
-    # ТЗ v0.4.6 W12: --pid и --pipe взаимоисключающие (раньше --pipe тихо отбрасывался
-    # при --pid); --pid обязан быть положительным (0 давал False и молча игнорировался,
-    # -1 уходил в поиск трубы \\.\pipe\-1)
-    pipe_group = parser.add_mutually_exclusive_group()
-    pipe_group.add_argument("--pid", type=int, help="PID запущенного Robur (альтернатива --pipe)")
-    pipe_group.add_argument("--pipe", help="Имя Pipe моста (по умолчанию: переменная ROBUR_MCP_PIPE, затем реестр экземпляров)")
-    options = parser.parse_args()
+def _resolve_pipe_target(parser: argparse.ArgumentParser, options: argparse.Namespace) -> None:
+    """ТЗ v0.4.6 W12: --pid/--pipe взаимоисключающие (add_mutually_exclusive_group);
+    --pid обязан быть положительным (0 давал False и молча игнорировался, -1 уходил в
+    поиск трубы \\\\.\\pipe\\-1). Вынесено из main() для unit-тестов (v0.4.6-fix)."""
     if options.pid is not None:
         if options.pid <= 0:
             parser.error("--pid must be positive")
         _client.explicit_pipe = str(options.pid)
     elif options.pipe:
         _client.explicit_pipe = options.pipe
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Robur MCP server (STDIO)")
+    pipe_group = parser.add_mutually_exclusive_group()
+    pipe_group.add_argument("--pid", type=int, help="PID запущенного Robur (альтернатива --pipe)")
+    pipe_group.add_argument("--pipe", help="Имя Pipe моста (по умолчанию: переменная ROBUR_MCP_PIPE, затем реестр экземпляров)")
+    options = parser.parse_args()
+    _resolve_pipe_target(parser, options)
 
     logging.basicConfig(
         level=os.environ.get("ROBUR_MCP_LOG", "INFO"),

@@ -177,10 +177,11 @@ def test_read_cancel_io_timeout_raises_pipe_read_timeout(client, win32_env, monk
 
     monkeypatch.setattr(win32event, "CreateEvent", lambda *a, **k: fake_event)
     monkeypatch.setattr(
-        win32event, "WaitForSingleObject", lambda ev, ms: win32event.WAIT_TIMEOUT)
+        win32event, "WaitForSingleObject",
+        lambda ev, ms: events.append(("Wait", ev, ms)) or win32event.WAIT_TIMEOUT)
     monkeypatch.setattr(win32file, "AllocateReadBuffer", lambda n: bytearray(n))
     monkeypatch.setattr(win32file, "ReadFile", _pending("ReadFile"))
-    monkeypatch.setattr(win32file, "CancelIo", lambda h: events.append("CancelIo"))
+    monkeypatch.setattr(win32file, "CancelIo", lambda h: events.append(("CancelIo", h)))
 
     def fake_get_overlapped(handle, overlapped, wait):
         assert wait is True
@@ -189,12 +190,20 @@ def test_read_cancel_io_timeout_raises_pipe_read_timeout(client, win32_env, monk
         raise pywintypes.error(ERROR_OPERATION_ABORTED, "GetOverlappedResult", "aborted")
 
     monkeypatch.setattr(win32file, "GetOverlappedResult", fake_get_overlapped)
-    monkeypatch.setattr(win32api, "CloseHandle", lambda h: events.append("CloseHandle"))
+    monkeypatch.setattr(win32api, "CloseHandle", lambda h: events.append(("CloseHandle", h)))
 
+    pipe_handle = object()
     with pytest.raises(PipeReadTimeout):
-        client._read_message(object(), 1.0)
+        client._read_message(pipe_handle, 1.0)
 
-    assert events == ["CancelIo", "GetOverlappedResult", "CloseHandle"]
+    # ТЗ v0.4.6-fix (аудит раунд 4): сверка аргументов — ms из read_timeout (1.0 с),
+    # CancelIo получил pipe-handle, CloseHandle — событие операции (симметрично W1)
+    assert events == [
+        ("Wait", fake_event, 1000),
+        ("CancelIo", pipe_handle),
+        "GetOverlappedResult",
+        ("CloseHandle", fake_event),
+    ]
 
 
 def test_write_error_after_io_pending_raises_partial(client, win32_env, monkeypatch):

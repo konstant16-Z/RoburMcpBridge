@@ -20,7 +20,7 @@
 |---|---|---|---|
 | C1 | `Stop()`: если bootstrap-поток не завершился за 3000 мс — cts НЕ диспозится и `_bootstrapThread` НЕ сбрасывается (exited-guard): живой `ServerLoopAsync` не падает с ObjectDisposedException, повторный `Start()` не плодит второй пайп-луп. Владение `cts.Dispose()` передано единственному владельцу — finally `BootstrapAndServe`; переживший Stop() поток сам снимает себя с учёта (`_bootstrapThread = null` в finally) | BridgeServer.cs (Stop/BootstrapAndServe) | `Code inspection (bridge)` — unit-теста гонки нет (воспроизведение требует точного тайминга) |
 | C2 | async-сбой санитайзера (`RESULT_SERIALIZATION_FAILED`) отдаёт `executionState: COMPLETED` — команда реально выполнилась (sync-семантика); `job.ExecutionState` (раньше write-only) читается `SerializeJobStatus`: `State==Done \|\| ExecCompleted → COMPLETED` (дефолт −1 legacy-объектов не даёт FAILED) | BridgeServer.cs (StartAsyncJob, SerializeJobStatus) | `Code inspection (bridge)` + `Automated test (C# unit)` (M-1 фикстуры обновлены: `ExecutionState = ExecCompleted`) |
-| C3 | `HandleRequest`: строгие типы — `protocolVersion`/`timeoutMs` принимаются только int/long (`Convert.ToInt32` принимал bool/string/дробные); симметрично L-1 v0.4.5 | BridgeServer.cs (HandleRequest) | `Code inspection (bridge)` |
+| C3 | `HandleRequest`: строгие типы — `protocolVersion`/`timeoutMs` принимаются только int/long (`Convert.ToInt32` принимал bool/string/дробные); симметрично L-1 v0.4.5. Тип/диапазон timeoutMs изолированы в `ValidateTimeoutMs` (internal static, раунд 4) | BridgeServer.cs (HandleRequest, ValidateTimeoutMs) | `Code inspection (bridge)` + `Automated test (C# unit)` (Test_V046_HandleRequest_StrictTypes ×10 — IsStrictInteger ×7 без allowlist-зависимости + ValidateTimeoutMs ×4 + e2e ×3, M68) |
 | C4 | `robur_get_active_project`: `timeout_ms=10000` согласован с `read_timeout=15 с` (раньше 240000: после BridgeOutcomeUnknown `_executeBusy` держался до 4 минут → BRIDGE_BUSY) | robur_mcp/server.py | `Code inspection (client)` + `Automated test (pytest)` (test_get_active_project_uses_consistent_timeouts + kwargs-проверки в project_tools) |
 
 ### WARNING
@@ -30,7 +30,7 @@
 | W5 | `WaitForPipeDrain()` удалён из `ProcessClientAsync` — синхронный FlushFileBuffers без таймаута ставил весь пайп-сервер навечно при клиенте, не вычитавшем ответ (локальный DoS) | BridgeServer.cs | `Code inspection (bridge)` |
 | W6 | `UiDispatcher.Post` при OperationCanceledException возвращает `CANCELED` (не бросает) → ветка CLIENT_DISCONNECTED в HandleRequest достижима; `Invoke<T>` при CANCELED бросает `OperationCanceledException` (v0.4.6-fix CRITICAL 1: иначе list_commands ловил её как BridgeUnavailableException → UI_BUSY) | UiDispatcher.cs | `Code inspection (bridge)` |
 | W7 | `list_commands`: OperationCanceledException не глотается (остановка моста), прочие сбои GetTasks → честный UI_BUSY (раньше ложный «ok, пустой каталог»); мёртвый `catch (TimeoutException)` удалён; дублирующие catch слиты (SMELL 6) | BridgeServer.cs | `Code inspection (bridge)` |
-| W8 | Санитайзер: ключ IDictionary — без `ToString()` на CAD-объекте (строка/примитив/**decimal**/Guid/Enum → значение, DateTime → «o», остальное → `[Тип]`); усечение строки/ключа — общий `TruncateStringSafe` с суррогатной проверкой на границе; Array/IList не дублируют `[Truncated]` | BridgeServer.cs | `Code inspection (bridge)` + `Automated test (C# unit)` (Test_V045_Sanitize_DictionaryBytesBudget ×2) |
+| W8 | Санитайзер: ключ IDictionary — без `ToString()` на CAD-объекте (строка/примитив/**decimal**/Guid/Enum → значение, DateTime → «o», остальное → `[Тип]`); усечение строки/ключа — общий `TruncateStringSafe` с суррогатной проверкой на границе; Array/IList не дублируют `[Truncated]` | BridgeServer.cs | `Code inspection (bridge)` + `Automated test (C# unit)` (Test_V045_Sanitize_DictionaryBytesBudget ×2 + Test_V046_Sanitize_Keys ×6 — decimal/DateTime/CAD-ключ/суррогат/коллизии, M70) |
 | W9 | `CleanupDeadEntries`: временные IOException/UnauthorizedAccess НЕ переименовывают валидный `<pid>.json` живого экземпляра в `.corrupt.*` | RegistryManager.cs | `Code inspection (bridge)` |
 | W10 | 5 методов с `InvalidOperationException("application host is not available")` → `BridgeUnavailableException` → `BRIDGE_UNAVAILABLE` (было `PLUGIN_EXECUTION_FAILED`) | Module.cs | `Code inspection (bridge)` |
 | W11 | `project.Model == null`: list_models не завышает total (пустой корень не добавляется); create_model/create_folder → `MODEL_CREATE_FAILED` вместо передачи null в PluginCoreOps | Module.cs | `Code inspection (bridge)` |
@@ -120,6 +120,22 @@ BridgeUnavailableException), W11 (project.Model null).
   TRANSPORT — правило статусов синхронизировано с TESTS/LIFECYCLE.
 - Live (pid 30176 → финальный прогон на pid 15952, DLL с SMELL 6): A1 PASSED,
   struct **55/55**, e2e **19/19** — полный цикл на финальной сборке.
+
+## 4.2 Раунд 4 (повторный аудит — SMELL 1/2 + PROTOCOL/INSTALL)
+
+- **SMELL 1**: raw-строки в test_server.py (`r"C:\p.rbproj"`, `r"C:\Projects"`) —
+  `` в обычной строке давала BEL в значении, отправляемом мосту.
+- **SMELL 2**: `--pid`/`--pipe` валидация вынесена в `_resolve_pipe_target` (server.py) —
+  unit-тесты ×5 (pid положительный/0/-1/SystemExit, конфликт mutually exclusive, pipe);
+  W2 — сверка аргументов `Wait`/`CancelIo`/`CloseHandle` (ms=1000, pipe-handle, event —
+  симметрично W1).
+- **Доки**: PROTOCOL — развесклена склеенная строка таблицы (`PROJECT_CREATE_FAILED` ||
+  `PROJECT_NOT_TRUSTED`), шапка v0.4.6, GetProcessTimes → won't fix, ERROR-состояние async
+  + «COMPLETED при RESULT_SERIALIZATION_FAILED» (v0.4.6 C2); INSTALL — шапка/таблица
+  «Проверено на» → v0.4.6 (отчёты 25–38).
+- **SuffixNext (повтор)** — закрыт ранее (aef555b): локальный словарь ветки IDictionary,
+  store под базой, surrogate-безопасная обрезка с резервом « #5000» — у аудитора был
+  срез коммита 5141448.
 
 ## 5. Вердикт
 

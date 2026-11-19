@@ -567,6 +567,36 @@ namespace RoburMcpBridge
             return raw is int || raw is long;
         }
 
+        /// <summary>
+        /// ТЗ v0.4.6-fix (аудит раунд 3): валидация timeoutMs (тип + диапазон) вынесена
+        /// из HandleRequest в internal static — unit-тесты без зависимости от allowlist
+        /// (гейт Allowlist.Load стоит до проверки timeoutMs). Возвращает null при
+        /// валидном значении (requested заполнен), иначе — текст ошибки для INVALID_ARGS.
+        /// </summary>
+        internal static string ValidateTimeoutMs(object rawTimeout, out int requested)
+        {
+            requested = BridgeConfig.ExecuteTimeoutMs;
+            if (!IsStrictInteger(rawTimeout))
+            {
+                return "timeoutMs must be an integer";
+            }
+            int parsed;
+            try
+            {
+                parsed = Convert.ToInt32(rawTimeout, CultureInfo.InvariantCulture);
+            }
+            catch (Exception)
+            {
+                return "timeoutMs must be an integer";
+            }
+            if (parsed < 1000 || parsed > BridgeConfig.MaxExecuteTimeoutMs)
+            {
+                return "timeoutMs must be between 1000 and " + BridgeConfig.MaxExecuteTimeoutMs;
+            }
+            requested = parsed;
+            return null;
+        }
+
         private static string ErrorTypeForCode(string code)
         {
             switch (code)
@@ -1111,39 +1141,16 @@ namespace RoburMcpBridge
                 int executeTimeoutMs = BridgeConfig.ExecuteTimeoutMs;
                 if (req.ContainsKey("timeoutMs") && req["timeoutMs"] != null)
                 {
-                    int requested;
-                    // ТЗ v0.4.6 CRITICAL 3: строгий тип — Convert.ToInt32 принимал
-                    // bool/string/дробные ("5000" == 5000)
-                    object rawTimeout = req["timeoutMs"];
-                    if (!IsStrictInteger(rawTimeout))
+                    // ТЗ v0.4.6-fix (аудит раунд 3): тип + диапазон — через internal
+                    // ValidateTimeoutMs (unit без allowlist-зависимости)
+                    string timeoutError = ValidateTimeoutMs(
+                        req["timeoutMs"], out int requested);
+                    if (timeoutError != null)
                     {
                         return BuildErrorResponse(
                             "INVALID_ARGS",
                             "InvalidArguments",
-                            "timeoutMs must be an integer",
-                            reqIdObj,
-                            diagnostic);
-                    }
-                    try
-                    {
-                        requested = Convert.ToInt32(rawTimeout, CultureInfo.InvariantCulture);
-                    }
-                    catch (Exception)
-                    {
-                        return BuildErrorResponse(
-                            "INVALID_ARGS",
-                            "InvalidArguments",
-                            "timeoutMs must be an integer",
-                            reqIdObj,
-                            diagnostic);
-                    }
-
-                    if (requested < 1000 || requested > BridgeConfig.MaxExecuteTimeoutMs)
-                    {
-                        return BuildErrorResponse(
-                            "INVALID_ARGS",
-                            "InvalidArguments",
-                            "timeoutMs must be between 1000 and " + BridgeConfig.MaxExecuteTimeoutMs,
+                            timeoutError,
                             reqIdObj,
                             diagnostic);
                     }
@@ -1603,10 +1610,6 @@ namespace RoburMcpBridge
             // ТЗ v0.4.1 M-1: кумулятивный бюджет UTF-8 байтов строк — 5000 × 64 KiB
             // иначе дают ~320 MB и падение на сериализации.
             public long Bytes;
-
-            // ТЗ v0.4.6-fix SMELL 6 (раунд 3): следующий суффикс на базовый ключ —
-            // O(1) уникализация коллидирующих ключей IDictionary
-            public Dictionary<string, int> SuffixNext;
         }
 
         // Б4: проверка типа исключения по всей цепочке базовых типов
@@ -1826,6 +1829,14 @@ namespace RoburMcpBridge
                     IDictionary idict = (IDictionary)obj;
                     Dictionary<string, object> dict = new Dictionary<string, object>();
                     int count = 0;
+                    // ТЗ v0.4.6-fix (аудит раунд 3, SMELL 6): счётчик следующего суффикса —
+                    // ЛОКАЛЬНЫЙ словарь ветки (не глобальный SanitizeState), запись ДО
+                    // дописывания суффикса: lookup по базовому ключу даёт O(1) на запись,
+                    // O(N) суммарно вместо O(N²)
+                    Dictionary<string, int> suffixNext = new Dictionary<string, int>(StringComparer.Ordinal);
+                    // резерв суффикса — худший случай " #5000" (6 символов при Max=5000)
+                    int suffixReserve = 6;
+                    int maxBaseLen = BridgeConfig.MaxStringLength - suffixReserve;
                     foreach (DictionaryEntry entry in idict)
                     {
                         // ТЗ v0.4.0 H4.4/N17: было `count++ > Max` — пропускало Max+1 элементов
@@ -1873,31 +1884,25 @@ namespace RoburMcpBridge
                         // обрезается так, чтобы ключ+суффикс не превышали MaxStringLength
                         if (dict.ContainsKey(keyStr))
                         {
-                            int suffix;
-                            if (state.SuffixNext != null && state.SuffixNext.ContainsKey(keyStr))
-                            {
-                                suffix = state.SuffixNext[keyStr];
-                            }
-                            else
-                            {
-                                suffix = 1;
-                            }
+                            // основа обрезается с резервом под " #5000" + проверкой
+                            // суррогатной пары на границе (v0.4.6-fix раунд 3)
                             string baseKey = keyStr;
-                            int maxBase = BridgeConfig.MaxStringLength - 4; // резерв под " #NNN"
-                            if (baseKey.Length > maxBase)
+                            if (baseKey.Length > maxBaseLen)
                             {
-                                baseKey = baseKey.Substring(0, maxBase);
+                                int cut = maxBaseLen;
+                                if (cut > 0 && char.IsHighSurrogate(baseKey[cut - 1]))
+                                {
+                                    cut--;
+                                }
+                                baseKey = baseKey.Substring(0, cut);
                             }
+                            int suffix = suffixNext.ContainsKey(baseKey) ? suffixNext[baseKey] : 1;
                             while (dict.ContainsKey(baseKey + " #" + suffix))
                             {
                                 suffix++;
                             }
+                            suffixNext[baseKey] = suffix + 1;
                             keyStr = baseKey + " #" + suffix;
-                            if (state.SuffixNext == null)
-                            {
-                                state.SuffixNext = new Dictionary<string, int>(StringComparer.Ordinal);
-                            }
-                            state.SuffixNext[keyStr] = suffix + 1;
                         }
                         state.Bytes += Encoding.UTF8.GetByteCount(keyStr);
                         if (state.Bytes > BridgeConfig.MaxSerializedBytes)

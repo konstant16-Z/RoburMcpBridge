@@ -445,9 +445,9 @@ async def test_bridge_status_and_open_project_pass_args():
     bridge = FakeBridge(ok({"status": "pong"}))
     async with Client(build_server(bridge)) as client:
         status = await client.call_tool("robur_bridge_status", {})
-        opened = await client.call_tool("robur_open_project", {"path": "C:\p\a.rbproj"})
+        opened = await client.call_tool("robur_open_project", {"path": r"C:\p\a.rbproj"})
     assert bridge.calls[0] == ("ping", None, None)
-    assert bridge.calls[1] == ("execute", "bridge_project_open", ["C:\p\a.rbproj"])
+    assert bridge.calls[1] == ("execute", "bridge_project_open", [r"C:\p\a.rbproj"])
     assert bridge.kwargs[1]["timeout_ms"] == 240000
     assert not status.is_error and not opened.is_error
 
@@ -459,7 +459,7 @@ async def test_create_project_and_folder_pass_full_params():
     bridge = FakeBridge(ok({"status": "ok"}))
     async with Client(build_server(bridge)) as client:
         created = await client.call_tool("robur_create_project", {
-            "name": "road1", "folder": "C:\Projects", "project_type": "rbproj",
+            "name": "road1", "folder": r"C:\Projects", "project_type": "rbproj",
             "template": "Road.zip"})
         folder = await client.call_tool(
             "robur_create_folder", {"name": " Папка ", "parent_pathid": ":Модели"})
@@ -478,3 +478,74 @@ async def test_get_active_project_uses_consistent_timeouts():
         await client.call_tool("robur_get_active_project", {})
     assert bridge.kwargs[0]["timeout_ms"] == 10000
     assert bridge.kwargs[0]["read_timeout"] == 15.0
+
+
+# ── ТЗ v0.4.6-fix (аудит раунд 4): unit-тесты валидации --pid/--pipe (W12) ───────────────
+
+
+def _make_parser_and_options(argv):
+    import argparse
+
+    from robur_mcp import server as server_mod
+
+    parser = argparse.ArgumentParser(description="test")
+    pipe_group = parser.add_mutually_exclusive_group()
+    pipe_group.add_argument("--pid", type=int)
+    pipe_group.add_argument("--pipe")
+    options = parser.parse_args(argv)
+    return parser, options, server_mod
+
+
+def test_resolve_pipe_target_pid_positive(monkeypatch):
+    parser, options, server_mod = _make_parser_and_options(["--pid", "4242"])
+    monkeypatch.setattr(server_mod._client, "explicit_pipe", None)
+    server_mod._resolve_pipe_target(parser, options)
+    assert server_mod._client.explicit_pipe == "4242"
+
+
+def test_resolve_pipe_target_pipe_value(monkeypatch):
+    parser, options, server_mod = _make_parser_and_options(["--pipe", "Topomatic.RoburMcpBridge.1.v1"])
+    monkeypatch.setattr(server_mod._client, "explicit_pipe", None)
+    server_mod._resolve_pipe_target(parser, options)
+    assert server_mod._client.explicit_pipe == "Topomatic.RoburMcpBridge.1.v1"
+
+
+def test_resolve_pipe_target_pid_zero_errors(monkeypatch):
+    import argparse
+
+    from robur_mcp import server as server_mod
+
+    parser = argparse.ArgumentParser(description="test")
+    pipe_group = parser.add_mutually_exclusive_group()
+    pipe_group.add_argument("--pid", type=int)
+    pipe_group.add_argument("--pipe")
+    options = parser.parse_args(["--pid", "0"])
+    monkeypatch.setattr(server_mod._client, "explicit_pipe", None)
+    with pytest.raises(SystemExit):
+        server_mod._resolve_pipe_target(parser, options)
+
+
+def test_resolve_pipe_target_pid_negative_errors(monkeypatch):
+    import argparse
+
+    from robur_mcp import server as server_mod
+
+    parser = argparse.ArgumentParser(description="test")
+    pipe_group = parser.add_mutually_exclusive_group()
+    pipe_group.add_argument("--pid", type=int)
+    pipe_group.add_argument("--pipe")
+    options = parser.parse_args(["--pid", "-1"])
+    monkeypatch.setattr(server_mod._client, "explicit_pipe", None)
+    with pytest.raises(SystemExit):
+        server_mod._resolve_pipe_target(parser, options)
+
+
+def test_resolve_pipe_target_pid_and_pipe_conflict():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="test")
+    pipe_group = parser.add_mutually_exclusive_group()
+    pipe_group.add_argument("--pid", type=int)
+    pipe_group.add_argument("--pipe")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--pid", "1", "--pipe", "x"])

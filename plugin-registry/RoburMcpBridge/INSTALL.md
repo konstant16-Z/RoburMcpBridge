@@ -1,4 +1,4 @@
-# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.5)
+# INSTALL.md — сборка и развёртывание RoburMcpBridge (v0.4.6)
 
 ## Состав
 
@@ -187,7 +187,7 @@ MSBuild.exe RoburMcpBridge.r50.csproj -p:Configuration=Debug
 
 | Variant | Версия платформы | Сборка моста | Статус | Отчёт |
 |---|---|---|---|---|
-| Robur edu | 16.0.62.12 | **v0.4.5** (bind 16.0.62.12) | ✅ Актуальная: E2E 19/19, A1, struct 55/55 (project_* tools), close-all, kill-safe (ghost cleanup), Dispose/unpublish, fresh install (LC7) | 25–37 |
+| Robur edu | 16.0.62.12 | **v0.4.6** (bind 16.0.62.12) | ✅ Актуальная: E2E 19/19, A1, struct 55/55 (project_* tools), close-all, kill-safe (ghost cleanup), Dispose/unpublish, fresh install (LC7) | 25–38 |
 | Robur rail | 16.0.50.8 (VM «VMRobur») | r50-флейвор (bind 16.0.50.7) | ⚠️ PARTIAL_RUNTIME: A1 pipe ×2, rail_probe ×2 (updategui COMPLETED, bridge_env ok, классификатор, NOT_ALLOWED, INVALID_ARGS), kill-safe (ghost cleanup), Dispose/unpublish — PASSED; `bridge_project_*` НЕ проверено | 27 |
 | Robur rail → edu (dev Bin) | 16.0.62.12 | **тот же r50-DLL** | ✅ Кросс-версия: A1 + rail_probe PASSED, list_commands 3573/3573 truncated=False — один r50-DLL покрывает обе платформы | 27 |
 | Robur (production) | — | — | Не проверялся (стенд недоступен; bridge функционально одинаков на платформах с PluginManager) | — |
