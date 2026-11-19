@@ -342,17 +342,18 @@ def main() -> int:
         if exc.code != "COMMAND_TIMEOUT":
             check("H-2 (v0.4.2): folder == имя проекта", False, exc.code)
             same = None
-        # Form2-ограничение: ответ не пришёл — проверяем сценарий 3.6 по диску;
-        # артефактов нет (Form2 завис ДО создания) — честный SKIP (ревью v0.4.4-fix:
-        # «46/46 или честно SKIP для Form2»), FAIL вводил бы в заблуждение
-        disk_ok = os.path.isdir(os.path.join(TARGET_DIR, "road1-" + ts2)) and os.path.isfile(
-            os.path.join(TARGET_DIR, "road1-" + ts2, "road1-" + ts2 + ".rbprojx"))
-        if disk_ok:
-            check("H-2 (v0.4.2): folder == имя проекта — по диску (Form2-таймаут)", True,
-                  exc.code + " / " + str(exc.details.get("executionState")) + " (артефакты на диске)")
         else:
-            print("SKIP  H-2 (v0.4.2): folder == имя проекта :: COMMAND_TIMEOUT без артефактов "
-                  "(Form2-ограничение, M40/M46) — сценарий 3.6 не покрыт этим прогоном")
+            # Form2-ограничение: ответ не пришёл — проверяем сценарий 3.6 по диску;
+            # артефактов нет (Form2 завис ДО создания) — честный SKIP (ревью v0.4.4-fix:
+            # «46/46 или честно SKIP для Form2»), FAIL вводил бы в заблуждение
+            disk_ok = os.path.isdir(os.path.join(TARGET_DIR, "road1-" + ts2)) and os.path.isfile(
+                os.path.join(TARGET_DIR, "road1-" + ts2, "road1-" + ts2 + ".rbprojx"))
+            if disk_ok:
+                check("H-2 (v0.4.2): folder == имя проекта — по диску (Form2-таймаут)", True,
+                      exc.code + " / " + str(exc.details.get("executionState")) + " (артефакты на диске)")
+            else:
+                print("SKIP  H-2 (v0.4.2): folder == имя проекта :: COMMAND_TIMEOUT без артефактов "
+                      "(Form2-ограничение, M40/M46) — сценарий 3.6 не покрыт этим прогоном")
     if same:
         check("H-2 (v0.4.2): folder == имя проекта -> ok",
               same.get("status") == "ok" and (same.get("projectFolder") or "").endswith("road1-" + ts2),
