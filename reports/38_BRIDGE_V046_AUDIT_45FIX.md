@@ -137,6 +137,15 @@ BridgeUnavailableException), W11 (project.Model null).
   store под базой, surrogate-безопасная обрезка с резервом « #5000» — у аудитора был
   срез коммита 5141448.
 
+## 4.3 Раунд 5 (аудит struct-пробы — H-2 fall-through)
+
+- **H-2 (v0.4.2) блок**: после записи FAIL по реальной ошибке create (не COMMAND_TIMEOUT)
+  выполнение проваливалось в disk_ok-логику — ложный `SKIP ... COMMAND_TIMEOUT` при
+  `PROJECT_CREATE_FAILED`/`PROJECT_NOT_TRUSTED` или второй противоречивый PASS при уже
+  существующей папке. Исправлено: disk_ok/SKIP-ветка перенесена в `else:` (diff аудита
+  принят); H-4 road:<ts> блок проверен — уже имел корректную if/else структуру.
+- Live: struct-проба 55/55 после фикса (pid 15952; H-2 v0.4.2 прошёл через ok-ветку).
+
 ## 5. Вердикт
 
 v0.4.6 — PASSED по DoD: build 0/0, C# **131/131**, pytest 78, live A1/struct 55/55/e2e 19/19
